@@ -1,387 +1,330 @@
 /**
- * Experimental: finds the tensioned highline next to the athlete in one frame.
+ * Follows the tensioned highline through the whole video.
  *
- * The tensioned line runs straight from the contact point (feet when standing on it, hands when
- * hanging) towards both anchors; it kinks at the contact point. So from the contact point, rays in
- * all directions are scored for a thin straight line (a ridge across the ray, one polarity along
- * it), and the best pair of rays pointing roughly away from each other is taken. The slack backup
- * line hangs in a curve and scores lower on straight rays.
+ * The line runs straight from the contact point (feet when standing, hands when hanging, hips when
+ * sitting or lying) towards both anchors and kinks at the contact: a V. `lineObserver.ts` measures
+ * per pose sample how line-like every direction around the possible contact points is; here the
+ * most plausible V over time is picked from that.
  */
-
-export interface GrayImage {
-  data: Float32Array;
-  width: number;
-  height: number;
-}
+import type { Contact, LineObservation } from "./lineObserver";
 
 export interface LineEstimate {
-  /** Contact point in frame-width units. */
+  /** Where the two halves meet (frame-width units). */
   contact: [number, number];
   /** Directions of the two line halves from the contact point (degrees, 0 = right, 90 = down). */
   angles: [number, number];
-  /** Length of the scored rays (frame-width units), from `start` to `start + reach`. */
+  /** The halves are drawn from `start` to `start + reach` (frame-width units) away from the contact. */
   start: number;
   reach: number;
-  /** Ray score against the median ray (higher = clearer line). */
+  /** Mean line-likeness of the two halves (about 1 = noise). */
   score: number;
-  via: "feet" | "hands";
-  /** Whether each half was actually seen in this frame (else it is the tracked guess). */
+  via: Contact;
+  /** Whether each half was actually seen around this time (else it is calculated from the rest of the video). */
   seen?: [boolean, boolean];
-}
-
-export interface LineOptions {
-  /** Angle step of the ray search (degrees). */
-  step: number;
-  /** The two halves must differ by at least this angle (degrees). */
-  minOpening: number;
-  /** Ray length in frame widths, and start distance in torso lengths. */
-  reach: number;
-  startTorso: number;
-  /** Ridge half-widths to try, in pixels of a 480 px wide image. */
-  widths: number[];
-  /** Below this score no line is reported. */
-  minScore: number;
-}
-
-export const defaultLineOptions: LineOptions = {
-  step: 3,
-  minOpening: 130,
-  reach: 0.35,
-  startTorso: 0.5,
-  widths: [1.5, 3, 6],
-  minScore: 6,
-};
-
-function sample(img: GrayImage, x: number, y: number): number {
-  const x0 = Math.floor(x);
-  const y0 = Math.floor(y);
-  const fx = x - x0;
-  const fy = y - y0;
-  const w = img.width;
-  const i = y0 * w + x0;
-  const d = img.data;
-  return (d[i] * (1 - fx) + d[i + 1] * fx) * (1 - fy) + (d[i + w] * (1 - fx) + d[i + w + 1] * fx) * fy;
-}
-
-/** Line-likeness of a ray from (cx, cy) in direction a (radians), image pixels. */
-function rayScore(img: GrayImage, cx: number, cy: number, a: number, r0: number, r1: number, widths: number[]): number {
-  const ux = Math.cos(a);
-  const uy = Math.sin(a);
-  const nx = -uy;
-  const ny = ux;
-  let best = 0;
-  for (const d of widths) {
-    let sum = 0;
-    let signSum = 0;
-    let n = 0;
-    let total = 0;
-    for (let r = r0; r < r1; r += 2) {
-      total++;
-      const x = cx + r * ux;
-      const y = cy + r * uy;
-      if (x < d + 1 || y < d + 1 || x > img.width - d - 2 || y > img.height - d - 2) continue;
-      const a0 = sample(img, x, y);
-      const ap = sample(img, x + d * nx, y + d * ny);
-      const am = sample(img, x - d * nx, y - d * ny);
-      const ridge = 2 * a0 - ap - am;
-      const v = Math.abs(ridge) - Math.abs(ap - am);
-      if (v > 0) sum += v;
-      signSum += Math.sign(ridge);
-      n++;
-    }
-    if (n < total * 0.5) continue;
-    // Mean ridge strength, times how consistently the line is darker (or lighter) than its sides
-    best = Math.max(best, (sum / n) * Math.abs(signSum / n));
-  }
-  return best;
-}
-
-/** Line-likeness of rays in `directions` evenly spaced directions (index i = i * 360 / directions degrees). */
-export function rayScores(
-  img: GrayImage,
-  point: [number, number],
-  torso: number,
-  directions = 180,
-  options: Partial<LineOptions> = {},
-): number[] {
-  const o = { ...defaultLineOptions, ...options };
-  const k = img.width;
-  const widths = o.widths.map((w) => (w * img.width) / 480);
-  const cx = point[0] * k;
-  const cy = point[1] * k;
-  const r0 = o.startTorso * torso * k;
-  const r1 = r0 + o.reach * k;
-  const out: number[] = [];
-  for (let i = 0; i < directions; i++) out.push(rayScore(img, cx, cy, (i * 2 * Math.PI) / directions, r0, r1, widths));
-  return out;
-}
-
-/**
- * `candidates` are possible contact points in frame-width units; `torso` the torso length in the
- * same units; `prev` a recent estimate to prefer similar directions.
- */
-export function detectLine(
-  img: GrayImage,
-  candidates: { via: LineEstimate["via"]; point: [number, number] }[],
-  torso: number,
-  prev: LineEstimate | null = null,
-  options: Partial<LineOptions> = {},
-): LineEstimate | null {
-  const o = { ...defaultLineOptions, ...options };
-  const k = img.width; // pixels per frame-width unit
-  const widths = o.widths.map((w) => (w * img.width) / 480);
-  const n = Math.round(360 / o.step);
-  let best: LineEstimate | null = null;
-  for (const c of candidates) {
-    const cx = c.point[0] * k;
-    const cy = c.point[1] * k;
-    const r0 = o.startTorso * torso * k;
-    const r1 = r0 + o.reach * k;
-    const scores: number[] = [];
-    for (let i = 0; i < n; i++) scores.push(rayScore(img, cx, cy, (i * o.step * Math.PI) / 180, r0, r1, widths));
-    const sorted = [...scores].sort((a, b) => a - b);
-    const base = sorted[sorted.length >> 1] + 1e-3;
-    const prior = (i: number, j: number) => {
-      if (!prev) return 1;
-      const d = (x: number, y: number) => {
-        const e = Math.abs(((x - y) % 360) + 360) % 360;
-        return e > 180 ? 360 - e : e;
-      };
-      const ai = i * o.step;
-      const aj = j * o.step;
-      const dd = Math.min(d(ai, prev.angles[0]) + d(aj, prev.angles[1]), d(ai, prev.angles[1]) + d(aj, prev.angles[0]));
-      return 1 + 0.5 * Math.exp(-(dd * dd) / (2 * 30 * 30));
-    };
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 1; j < n; j++) {
-        const opening = Math.min((j - i) * o.step, 360 - (j - i) * o.step);
-        if (opening < o.minOpening) continue;
-        const score = ((scores[i] + scores[j]) / (2 * base)) * prior(i, j);
-        if (!best || score > best.score) {
-          best = {
-            contact: c.point,
-            angles: [i * o.step, j * o.step],
-            start: o.startTorso * torso,
-            reach: o.reach,
-            score,
-            via: c.via,
-          };
-        }
-      }
-    }
-  }
-  return best && best.score >= o.minScore ? best : null;
-}
-
-/** What one pose sample saw of the line: ray scores from the possible contact points. */
-export interface LineObservation {
-  time: number;
-  torso: number;
-  /** Torso tilt in degrees (0 = upright), to tell standing from hanging. */
-  tilt: number;
-  contacts: { via: LineEstimate["via"]; point: [number, number]; scores: number[] }[];
 }
 
 export interface LineTrackOptions {
   /** The two halves' main directions must differ by at least this angle (degrees). */
   minOpening: number;
-  /** A half may deviate from its main direction by up to this angle (degrees) in a frame. */
+  /** A half may deviate from its main direction by up to this angle (degrees). */
   maxDeviation: number;
-  /** Deviation (degrees) that costs as much as one unit of score. */
+  /** Deviation (degrees) from the main / calculated direction that costs one unit of evidence. */
   deviationScale: number;
+  refinedScale: number;
   /** Typical change of a half's direction per second (degrees). */
   turnPerSecond: number;
-  /** Cost of switching between feet and hands as the contact. */
+  /** Cost of changing the contact, and of a contact that does not suit the posture. */
   switchCost: number;
-  /** Cost for feet as contact when not upright, and for hands when upright. */
   postureCost: number;
-  /** A half counts as seen in a frame from this score (vs. the median ray) on. */
-  minScore: number;
+  /** Line-likeness (1 = noise) that counts as nothing, and the most that counts. */
+  floor: number;
+  cap: number;
+  /** A half counts as seen from this line-likeness on (median over neighbouring samples). */
+  minSeen: number;
+  /** Time window (seconds) in which direction is related to the athlete's height. */
+  heightWindow: number;
 }
 
 export const defaultLineTrackOptions: LineTrackOptions = {
-  minOpening: 120,
-  maxDeviation: 30,
-  deviationScale: 40,
-  turnPerSecond: 120,
-  switchCost: 6,
-  postureCost: 4,
-  minScore: 2,
+  minOpening: 110,
+  maxDeviation: 36,
+  deviationScale: 30,
+  refinedScale: 9,
+  turnPerSecond: 60,
+  switchCost: 5,
+  postureCost: 2,
+  floor: 1.4,
+  cap: 4,
+  minSeen: 1.8,
+  heightWindow: 5,
 };
 
-/** Scores divided by their median, capped, and widened by one direction step. */
-function normalised(scores: number[], cap = 10): number[] {
-  const positive = scores.filter((v) => v > 0).sort((p, q) => p - q);
-  const base = (positive.length ? positive[positive.length >> 1] : 1) + 1e-3;
-  const n = scores.map((v) => Math.min(v / base, cap));
-  return n.map((v, i) => Math.max(v, n[(i + 1) % n.length], n[(i + n.length - 1) % n.length]));
-}
+const VIAS: Contact[] = ["feet", "hands", "hips"];
 
 /**
- * Follows the line through the whole video.
+ * 1. Main directions: the anchors do not move, so over the video each half points in about the same
+ *    direction. The two directions whose surroundings hold a line most often win.
+ * 2. Contact: feet, hands or hips per sample (Viterbi with a switching cost and a posture prior).
+ * 3. Per half the direction over time (Viterbi: line-like, near the main direction, slow change).
+ * 4. The V gets steeper the lower the athlete is. From the samples where a half was clearly seen,
+ *    its direction is calculated from the athlete's height nearby in time; step 3 is then repeated
+ *    close to that calculated direction. So a half hidden for a moment still points the right way,
+ *    and a branch that looks like a line does not win.
  *
- * 1. Main directions: the anchors do not move, so over the video each half of the line points in
- *    about the same direction. The two best directions (at least `minOpening` apart) of the mean
- *    ray score over all upright samples are the halves' main directions. A branch or an arm that
- *    looks like a line in a few frames cannot win this vote.
- * 2. Contact: feet or hands per sample, whichever sees the halves better (2-state Viterbi with a
- *    switching cost and a posture prior).
- * 3. Per half a Viterbi over the deviation from its main direction (the V gets steeper at the
- *    bottom of a bounce): high ray score, small deviation, slow change.
- *
+ * `cameraY(time)` is the background's vertical movement (frame widths), to get the real height.
  * Returns one estimate per observation, or null where there is no contact point.
  */
-export function trackLine(obs: LineObservation[], options: Partial<LineTrackOptions> = {}): (LineEstimate | null)[] {
+export function trackLine(
+  obs: LineObservation[],
+  cameraY: (time: number) => number = () => 0,
+  options: Partial<LineTrackOptions> = {},
+): (LineEstimate | null)[] {
   const o = { ...defaultLineTrackOptions, ...options };
   const first = obs.find((x) => x.contacts.length);
   if (!first) return obs.map(() => null);
   const dirs = first.contacts[0].scores.length;
   const step = 360 / dirs;
-  const vias: LineEstimate["via"][] = ["feet", "hands"];
-  const norm = obs.map((x) => vias.map((v) => {
-    const c = x.contacts.find((k) => k.via === v);
-    return c ? normalised(c.scores) : null;
-  }));
-
-  // 1. Main directions from upright samples' feet: the direction whose ±maxDeviation window
-  // holds a clear line in the most samples
+  const T = obs.length;
+  const mod = (i: number) => ((i % dirs) + dirs) % dirs;
   const R = Math.round(o.maxDeviation / step);
-  const windowMax = (n: number[], d: number) => {
+
+  /** Evidence per direction: nothing for noise, capped, widened by one step. */
+  const evidence = obs.map((x) =>
+    VIAS.map((v) => {
+      const c = x.contacts.find((k) => k.via === v);
+      if (!c) return null;
+      const e = c.scores.map((s) => Math.min(o.cap, Math.max(0, s - o.floor)));
+      return e.map((s, i) => Math.max(s, 0.8 * e[mod(i + 1)], 0.8 * e[mod(i - 1)]));
+    }),
+  );
+  const windowMax = (e: number[], d: number) => {
     let best = 0;
-    for (let k = -R; k <= R; k++) best = Math.max(best, n[(d + k + dirs) % dirs]);
+    for (let k = -R; k <= R; k++) best = Math.max(best, e[mod(d + k)] * (1 - 0.5 * (Math.abs(k) / R) ** 2));
     return best;
   };
+
+  // 1. Main directions
   const votes = new Array<number>(dirs).fill(0);
-  const vote = (n: number[]) => {
-    for (let i = 0; i < dirs; i++) votes[i] += Math.min(windowMax(n, i), 6);
-  };
-  let count = 0;
-  obs.forEach((x, t) => {
-    const n = norm[t][0];
-    if (!n || !(Math.abs(x.tilt) < 70)) return;
-    vote(n);
-    count++;
-  });
-  if (!count) {
-    // Never upright on the feet: use whatever contact there is
-    for (const pair of norm) {
-      const n = pair[0] ?? pair[1];
-      if (n) vote(n);
-    }
+  for (let t = 0; t < T; t++) {
+    const upright = Math.abs(obs[t].tilt) < 60;
+    const e = evidence[t][upright ? 0 : 1] ?? evidence[t][0] ?? evidence[t][1];
+    if (e) for (let i = 0; i < dirs; i++) votes[i] += windowMax(e, i);
   }
   const apart = (i: number, j: number) => {
     const d = Math.abs(i - j) % dirs;
     return Math.min(d, dirs - d) * step;
   };
-  /** Best direction among the allowed ones; on a plateau of equally good ones, its middle. */
-  const pick = (allowed: (i: number) => boolean) => {
-    let best = -1;
-    for (let i = 0; i < dirs; i++) if (allowed(i) && (best < 0 || votes[i] > votes[best])) best = i;
-    if (best < 0) return 0;
-    const level = votes[best] * 0.98;
-    let lo = 0;
-    let hi = 0;
-    while (lo > -dirs / 4 && allowed((best + lo - 1 + dirs) % dirs) && votes[(best + lo - 1 + dirs) % dirs] >= level) lo--;
-    while (hi < dirs / 4 && allowed((best + hi + 1) % dirs) && votes[(best + hi + 1) % dirs] >= level) hi++;
-    return (best + Math.round((lo + hi) / 2) + dirs) % dirs;
-  };
-  const d1 = pick(() => true);
-  const d2 = pick((i) => apart(i, d1) >= o.minOpening);
-  const main = [d1, d2];
-
-  // 2. Contact per sample
-  const gain = obs.map((x, t) =>
-    vias.map((v, c) => {
-      const n = norm[t][c];
-      if (!n) return -50;
-      const upright = Math.abs(x.tilt) < 60;
-      const wrongPosture = (v === "hands") === upright;
-      return Math.min(windowMax(n, d1), 6) + Math.min(windowMax(n, d2), 6) - (wrongPosture ? o.postureCost : 0);
-    }),
-  );
-  const choice = new Array<number>(obs.length).fill(0);
-  {
-    let cost = [0, 0];
-    const back: number[][] = [];
-    for (let t = 0; t < obs.length; t++) {
-      const next = [0, 0];
-      const arg = [0, 0];
-      for (let c = 0; c < 2; c++) {
-        const stay = cost[c];
-        const move = cost[1 - c] + o.switchCost;
-        arg[c] = stay <= move ? c : 1 - c;
-        next[c] = Math.min(stay, move) - gain[t][c];
+  let main: [number, number] = [0, dirs >> 1];
+  let bestPair = -Infinity;
+  for (let i = 0; i < dirs; i++) {
+    for (let j = i + 1; j < dirs; j++) {
+      const open = apart(i, j);
+      if (open < o.minOpening) continue;
+      // The two halves of a taut line are nearly opposite each other
+      const v = (votes[i] + votes[j]) * (1 - 0.2 * ((180 - open) / 70) ** 2);
+      if (v > bestPair) {
+        bestPair = v;
+        main = [i, j];
       }
-      cost = next;
-      back.push(arg);
-    }
-    let c = cost[0] <= cost[1] ? 0 : 1;
-    for (let t = obs.length - 1; t >= 0; t--) {
-      choice[t] = c;
-      c = back[t][c];
     }
   }
 
-  // 3. Deviation from the main direction per half
-  const K = 2 * R + 1;
-  const paths = main.map((d) => {
-    let cost = new Float64Array(K);
-    const back: Int16Array[] = [];
-    for (let t = 0; t < obs.length; t++) {
-      const n = norm[t][choice[t]];
-      const oc = new Float64Array(K);
-      for (let k = 0; k < K; k++) {
-        const off = (k - R) * step;
-        oc[k] = -(n ? Math.min(n[(d + k - R + dirs) % dirs], 8) : 0) / 2 + (off / o.deviationScale) ** 2;
-      }
-      const bk = new Int16Array(K);
-      if (t === 0) {
-        cost = oc;
-        back.push(bk);
-        continue;
-      }
-      const dt = Math.max(1 / 60, obs[t].time - obs[t - 1].time);
-      const s = Math.max(2 * step, o.turnPerSecond * dt);
-      const next = new Float64Array(K);
-      for (let k = 0; k < K; k++) {
-        let best = Infinity;
-        let arg = 0;
-        for (let j = 0; j < K; j++) {
-          const c = cost[j] + (((k - j) * step) / s) ** 2;
-          if (c < best) {
-            best = c;
-            arg = j;
-          }
-        }
-        next[k] = best + oc[k];
-        bk[k] = arg;
-      }
-      cost = next;
-      back.push(bk);
-    }
-    let k = 0;
-    for (let j = 1; j < K; j++) if (cost[j] < cost[k]) k = j;
-    const path = new Array<number>(obs.length).fill(0);
-    for (let t = obs.length - 1; t >= 0; t--) {
-      path[t] = (d + k - R + dirs) % dirs;
-      k = back[t][k];
-    }
-    return path;
+  // 2. Contact per sample
+  const gain = obs.map((x, t) =>
+    VIAS.map((v, c) => {
+      const e = evidence[t][c];
+      if (!e) return -20;
+      // Does this contact suit the posture? 0 = yes, 1 = hardly
+      const odd =
+        v === "feet" ? (x.feetDown > 0.5 ? 0 : x.feetDown > 0 ? 0.5 : 1) : v === "hands" ? (x.handsUp > 0.5 ? 0.2 : x.handsUp > -0.3 ? 0.7 : 1.2) : 1;
+      return windowMax(e, main[0]) + windowMax(e, main[1]) - odd * o.postureCost;
+    }),
+  );
+  const choice = viterbi(T, VIAS.length, (t, c) => -gain[t][c], (_, a, b) => (a === b ? 0 : o.switchCost));
+
+  // Height of the contact against the background: what the direction depends on
+  const height = obs.map((x, t) => {
+    const c = x.contacts.find((k) => k.via === VIAS[choice[t]]);
+    return c ? c.point[1] - cameraY(x.time) : NaN;
   });
 
+  // 3. and 4. Direction per half, as continuous angle offsets from the main direction
+  const K = 2 * R + 1;
+  const halves = main.map((d) => {
+    const run = (expected: number[] | null) =>
+      viterbi(
+        T,
+        K,
+        (t, k) => {
+          const e = evidence[t][choice[t]];
+          const off = (k - R) * step;
+          const far = expected ? (off - expected[t]) / o.refinedScale : off / o.deviationScale;
+          return -(e ? e[mod(d + k - R)] : 0) + Math.min(far * far, 9);
+        },
+        (t, a, b) => {
+          const dt = Math.max(1 / 30, obs[t].time - obs[t - 1].time);
+          // After a gap or a cut the direction is free again
+          if (dt > 1) return 0;
+          return (((a - b) * step) / Math.max(1.5 * step, o.turnPerSecond * dt)) ** 2;
+        },
+      );
+    let path = run(null);
+    let expected: number[] | null = null;
+    for (let pass = 0; pass < 2; pass++) {
+      expected = fitToHeight(
+        obs.map((x) => x.time),
+        height,
+        path.map((k) => (k - R) * step),
+        path.map((k, t) => evidence[t][choice[t]]?.[mod(d + k - R)] ?? 0),
+        o.heightWindow,
+      ).map((v) => Math.max(-o.maxDeviation, Math.min(o.maxDeviation, v)));
+      path = run(expected);
+    }
+    return { path, expected: expected! };
+  });
+
+  // Seen: line-like over neighbouring samples, not just once
+  const strength = halves.map(({ path }, i) =>
+    path.map((k, t) => {
+      const c = obs[t].contacts.find((q) => q.via === VIAS[choice[t]]);
+      if (!c) return 0;
+      const at = mod(main[i] + k - R);
+      return Math.max(c.scores[at], c.scores[mod(at + 1)], c.scores[mod(at - 1)]);
+    }),
+  );
+
   return obs.map((x, t) => {
-    const n = norm[t][choice[t]];
-    const c = x.contacts.find((k) => k.via === vias[choice[t]]);
-    if (!n || !c) return null;
-    const s = [n[paths[0][t]], n[paths[1][t]]];
+    const c = x.contacts.find((k) => k.via === VIAS[choice[t]]);
+    if (!c) return null;
+    const lines = halves.map(({ path, expected }, i) => {
+      const near = [t - 1, t, t + 1].filter((q) => q >= 0 && q < T && Math.abs(obs[q].time - x.time) < 0.25).map((q) => strength[i][q]).sort((a, b) => a - b);
+      const seen = near[near.length >> 1] >= o.minSeen && strength[i][t] >= o.floor;
+      // The best of the neighbouring direction steps
+      let at = mod(main[i] + path[t] - R);
+      for (const n of [at + 1, at - 1]) if (c.scores[mod(n)] > c.scores[at]) at = mod(n);
+      const angle = seen ? at * step : main[i] * step + expected[t];
+      return { angle: (angle + 360) % 360, shift: seen ? c.shifts[at] : 0, seen };
+    });
     return {
-      contact: c.point,
-      angles: [paths[0][t] * step, paths[1][t] * step],
-      start: defaultLineOptions.startTorso * x.torso,
-      reach: defaultLineOptions.reach,
-      score: (s[0] + s[1]) / 2,
-      via: vias[choice[t]],
-      seen: [s[0] >= o.minScore, s[1] >= o.minScore],
+      contact: apex(c.point, lines, x.torso),
+      angles: [lines[0].angle, lines[1].angle],
+      start: 0.35 * x.torso,
+      reach: 0.35,
+      score: Math.round(((strength[0][t] + strength[1][t]) / 2) * 100) / 100,
+      via: c.via,
+      seen: [lines[0].seen, lines[1].seen],
     };
   });
+}
+
+/** Where the two halves meet: closest point to both, held near the pose's contact point. */
+function apex(p: [number, number], lines: { angle: number; shift: number; seen: boolean }[], torso: number): [number, number] {
+  // Minimise the squared distances to the lines + 0.05 × the squared distance to p (relative to p)
+  let [a, b, d, u, v] = [0.05, 0, 0.05, 0, 0];
+  for (const l of lines) {
+    if (!l.seen) continue;
+    const r = (l.angle * Math.PI) / 180;
+    const nx = -Math.sin(r);
+    const ny = Math.cos(r);
+    a += nx * nx;
+    b += nx * ny;
+    d += ny * ny;
+    u += nx * l.shift;
+    v += ny * l.shift;
+  }
+  const det = a * d - b * b;
+  let dx = (u * d - v * b) / det;
+  let dy = (a * v - b * u) / det;
+  const max = 0.6 * torso;
+  const len = Math.hypot(dx, dy);
+  if (len > max) {
+    dx *= max / len;
+    dy *= max / len;
+  }
+  return [Math.round((p[0] + dx) * 1e4) / 1e4, Math.round((p[1] + dy) * 1e4) / 1e4];
+}
+
+/** Cheapest path through `states` states over T steps. */
+function viterbi(T: number, states: number, data: (t: number, s: number) => number, move: (t: number, from: number, to: number) => number): number[] {
+  let cost = Array.from({ length: states }, (_, s) => data(0, s));
+  const back: Int16Array[] = [new Int16Array(states)];
+  for (let t = 1; t < T; t++) {
+    const next = new Array<number>(states);
+    const from = new Int16Array(states);
+    for (let s = 0; s < states; s++) {
+      let best = Infinity;
+      for (let q = 0; q < states; q++) {
+        const c = cost[q] + move(t, q, s);
+        if (c < best) {
+          best = c;
+          from[s] = q;
+        }
+      }
+      next[s] = best + data(t, s);
+    }
+    cost = next;
+    back.push(from);
+  }
+  let s = cost.indexOf(Math.min(...cost));
+  const path = new Array<number>(T).fill(0);
+  for (let t = T - 1; t >= 0; t--) {
+    path[t] = s;
+    s = back[t][s];
+  }
+  return path;
+}
+
+/**
+ * Direction offset expected at each time from the height at that time: weighted straight-line fit
+ * offset = a + b · height over the samples nearby in time.
+ */
+export function fitToHeight(times: number[], height: number[], offset: number[], weight: number[], window: number): number[] {
+  return times.map((t, i) => {
+    let [w, wh, wo, whh, who] = [0, 0, 0, 0, 0];
+    const h0 = Number.isFinite(height[i]) ? height[i] : 0;
+    for (let j = 0; j < times.length; j++) {
+      const dt = (times[j] - t) / window;
+      if (Math.abs(dt) > 2.5 || !Number.isFinite(height[j]) || !(weight[j] > 0)) continue;
+      const q = weight[j] * Math.exp((-dt * dt) / 2);
+      const h = height[j] - h0;
+      w += q;
+      wh += q * h;
+      wo += q * offset[j];
+      whh += q * h * h;
+      who += q * h * offset[j];
+    }
+    if (w < 1e-6) return 0;
+    // Little spread in height: rather the mean than a wild slope
+    const varH = whh - (wh * wh) / w + 0.002 * w;
+    const slope = (who - (wh * wo) / w) / varH;
+    return wo / w - slope * (wh / w);
+  });
+}
+
+/**
+ * Puts the line estimates onto the pose frames. Frames between two estimates get a line in between
+ * them if both touch the body at the same place.
+ */
+export function fillLines(frames: { time: number; line?: LineEstimate }[], times: number[], lines: (LineEstimate | null)[]): void {
+  let i = 0;
+  for (const f of frames) {
+    while (i + 1 < times.length && times[i + 1] <= f.time + 1e-4) i++;
+    const a = lines[i];
+    if (!a || times[i] > f.time + 1e-4) continue;
+    if (f.time - times[i] < 1e-3) {
+      f.line = a;
+      continue;
+    }
+    const b = lines[i + 1];
+    if (!b || b.via !== a.via || times[i + 1] - times[i] > 0.3) continue;
+    const q = (f.time - times[i]) / (times[i + 1] - times[i]);
+    const mix = (u: number, v: number) => Math.round((u + (v - u) * q) * 1e4) / 1e4;
+    const turn = (u: number, v: number) => (mix(u, u + (((v - u + 540) % 360) - 180)) + 360) % 360;
+    f.line = {
+      ...a,
+      contact: [mix(a.contact[0], b.contact[0]), mix(a.contact[1], b.contact[1])],
+      angles: [turn(a.angles[0], b.angles[0]), turn(a.angles[1], b.angles[1])],
+      seen: a.seen && b.seen ? [a.seen[0] && b.seen[0], a.seen[1] && b.seen[1]] : a.seen,
+    };
+  }
 }

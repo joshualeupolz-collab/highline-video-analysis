@@ -51,8 +51,8 @@ export const MEDIAPIPE_INDEX: Record<KeypointName, number> = {
 export interface PoseFrame {
   time: number;
   points: number[];
-  /** Where the detection came from: crop around the predicted pose, crop from the motion focus, whole frame, or filled in between detections. */
-  source: "track" | "motion" | "full" | "interpolated";
+  /** Where the detection came from: crop around the predicted pose, crop around a found person, or filled in between detections. */
+  source: "track" | "person" | "interpolated";
   /** Experimental: the tensioned line at this moment, if it was found. */
   line?: LineEstimate;
 }
@@ -68,6 +68,8 @@ export interface PoseTrack {
   missed?: number[];
   /** How many samples were taken in dense mode (fast or unclear movement). */
   dense?: number;
+  /** The people found in the video and which of them was tracked. */
+  subject?: SubjectInfo;
 }
 
 /** Per-sample body measures derived from a pose (degrees and frame-width units). */
@@ -108,3 +110,13 @@ export interface PoseSignals {
   feet: number[];
 }
 
+
+/** Who was tracked. */
+export interface SubjectInfo {
+  /** The tracked person's places in the frames that were searched (box centre and size, frame-width units). */
+  seen: { time: number; x: number; y: number; w: number; h: number }[];
+  /** Was it clear who is meant, or did the user choose? */
+  by: "auto" | "user" | "guess" | "none";
+  /** Number of different people that were found more than once. */
+  people: number;
+}

@@ -1,4 +1,6 @@
-import { analyze } from "../analysis/analyze";
+import { analyze, analyzeFeed } from "../analysis/analyze";
+import { imageFeed } from "../analysis/frameFeed";
+import { coverTiles, createPersonDetector } from "../analysis/pose/person";
 import { loadVideo, playFrames } from "../analysis/videoFrames";
 import { evaluateCutPoints } from "../analysis/evaluate";
 import { legExtension, legReference, poseFeatures } from "../analysis/pose/features";
@@ -709,6 +711,10 @@ new ResizeObserver(refresh).observe(video);
 // Hook for automated tests (scripts/browser-eval.mjs).
 (window as unknown as { bdcBench: unknown }).bdcBench = {
   analyze,
+  analyzeFeed,
+  imageFeed,
+  createPersonDetector,
+  coverTiles,
   playFrames,
   loadVideo,
   state: () => ({ shownTime, currentTime: video.currentTime, frame: FRAME }),

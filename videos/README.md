@@ -13,6 +13,7 @@ Hand-marked bottom dead centers go next to each video as `video-XX.bdc.json` (sa
 | video-06.mp4 | SaveVid.Net_AQNSl6NbSNRBUgErxCEKm11PxuLwzvF7r3iGE7kT7RV57QTwVJRRGaaH1hjlwjcWtiH8aSVh6Vkm7GbhWPdcXAFSRzLEXAOZVOWrWDM.mp4 |
 | video-07.mp4 | SaveVid.Net_AQOMtrOKPjBU76OXwZ_xKMPPsWBK280Q2-F1lhqUz9BXWtf-TqV8X9_x9SH-nPFiQMsJnwYUL_AzGYhvcJvyV6NgPVZXM-K0ppGBRZU.mp4 |
 | video-08.mp4 | SaveVid.Net_AQPx6ypN3fr8nNVEldsszZ-dtMp1IUD-HH0HdCWbLktYAONO_vma_cHhUXd8Hq05pm748npTzXRKL9USG-jt7Fh4LV3mwPuVsam5yko.mp4 |
+| video-09.mp4 | 4_5900103042459508508.mp4 |
 
 Notes: video-01 (tight telephoto) and video-07 contain cuts; video-02 starts with a short dark intro;
 video-04 and video-06 are filmed with a (nearly) fixed camera.

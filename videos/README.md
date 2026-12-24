@@ -17,3 +17,8 @@ Hand-marked bottom dead centers go next to each video as `video-XX.bdc.json` (sa
 
 Notes: video-01 (tight telephoto) and video-07 contain cuts; video-02 starts with a short dark intro;
 video-04 and video-06 are filmed with a (nearly) fixed camera.
+
+`line-truth.json` holds hand marks for single frames of all videos (126 in total): where the line is
+touched (`via`: feet, hands, other body part, none = in the air), the contact point, a far point on
+each visible half of the line, and the athlete's head and hip. Units: frame widths. Used by
+`npm run evaluate:line -- <dir with .auto.json files>`.

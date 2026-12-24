@@ -115,7 +115,12 @@ export async function createPersonDetector(
 
 const LOOK_W = 16;
 const LOOK_H = 32;
-const BINS = 14;
+/** Limits of the colour classes: red against green, blue against yellow (relative to the brightness), brightness. */
+const RED_GREEN = [-0.12, 0.06, 0.2, 0.38, 0.55];
+const BLUE_YELLOW = [-0.3, -0.1, 0.05];
+const BRIGHT = [60, 125, 185];
+const BINS = 96;
+const classOf = (limits: number[], v: number) => limits.reduce((n, l) => n + (v >= l ? 1 : 0), 0);
 
 /** Colour histogram of the upper and lower half of a 16 × 32 px person picture; the middle counts most. */
 export function lookOf(rgba: Uint8ClampedArray | number[]): number[] {
@@ -124,18 +129,10 @@ export function lookOf(rgba: Uint8ClampedArray | number[]): number[] {
     for (let x = 0; x < LOOK_W; x++) {
       const i = (y * LOOK_W + x) * 4;
       const [r, g, b] = [rgba[i], rgba[i + 1], rgba[i + 2]];
-      const max = Math.max(r, g, b);
-      const min = Math.min(r, g, b);
-      const c = max - min;
+      const max = Math.max(r, g, b, 30);
       const u = (x + 0.5) / LOOK_W - 0.5;
       const weight = Math.exp(-(u * u) / (2 * 0.18 * 0.18));
-      let bin: number;
-      if (max > 40 && c / max > 0.28) {
-        const hue = max === r ? ((g - b) / c + 6) % 6 : max === g ? (b - r) / c + 2 : (r - g) / c + 4;
-        // Two brightness levels for reds and oranges tell skin from red cloth
-        bin = Math.floor((hue / 6) * 8 + 0.5) % 8;
-        if ((bin === 0 || bin === 1) && max > 150) bin = 8 + bin;
-      } else bin = 10 + Math.min(3, max >> 6);
+      const bin = classOf(RED_GREEN, (r - g) / max) * 16 + classOf(BLUE_YELLOW, (b - (r + g) / 2) / max) * 4 + classOf(BRIGHT, (r + g + b) / 3);
       out[(y < LOOK_H / 2 ? 0 : BINS) + bin] += weight;
     }
   }

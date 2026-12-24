@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "analyze": "tsx scripts/analyze-node.ts",
     "evaluate": "tsx scripts/evaluate.ts",
+    "evaluate:line": "tsx scripts/evaluate-line.ts",
     "assets": "node scripts/prepare-pose-assets.mjs",
     "predev": "npm run -s assets",
     "prebuild": "npm run -s assets"

@@ -55,7 +55,7 @@ export const defaultLineTrackOptions: LineTrackOptions = {
   postureCost: 2,
   floor: 1.4,
   cap: 4,
-  minSeen: 1.8,
+  minSeen: 2.2,
   heightWindow: 5,
 };
 
@@ -316,15 +316,22 @@ export function fillLines(frames: { time: number; line?: LineEstimate }[], times
       continue;
     }
     const b = lines[i + 1];
-    if (!b || b.via !== a.via || times[i + 1] - times[i] > 0.3) continue;
+    if (!b || times[i + 1] - times[i] > 0.3) continue;
     const q = (f.time - times[i]) / (times[i + 1] - times[i]);
-    const mix = (u: number, v: number) => Math.round((u + (v - u) * q) * 1e4) / 1e4;
-    const turn = (u: number, v: number) => (mix(u, u + (((v - u + 540) % 360) - 180)) + 360) % 360;
-    f.line = {
-      ...a,
-      contact: [mix(a.contact[0], b.contact[0]), mix(a.contact[1], b.contact[1])],
-      angles: [turn(a.angles[0], b.angles[0]), turn(a.angles[1], b.angles[1])],
-      seen: a.seen && b.seen ? [a.seen[0] && b.seen[0], a.seen[1] && b.seen[1]] : a.seen,
-    };
+    const line = mixLines(a, b, q);
+    if (line) f.line = line;
   }
+}
+
+/** The line between two estimates, `q` = 0 (a) … 1 (b). None while it moves from one body part to another. */
+export function mixLines(a: LineEstimate, b: LineEstimate, q: number): LineEstimate | undefined {
+  if (a.via !== b.via) return undefined;
+  const mix = (u: number, v: number) => Math.round((u + (v - u) * q) * 1e4) / 1e4;
+  const turn = (u: number, v: number) => (mix(u, u + (((v - u + 540) % 360) - 180)) + 360) % 360;
+  return {
+    ...a,
+    contact: [mix(a.contact[0], b.contact[0]), mix(a.contact[1], b.contact[1])],
+    angles: [turn(a.angles[0], b.angles[0]), turn(a.angles[1], b.angles[1])],
+    seen: a.seen && b.seen ? [a.seen[0] && b.seen[0], a.seen[1] && b.seen[1]] : a.seen,
+  };
 }

@@ -12,6 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { KEYPOINTS } from "../src/analysis/core";
+import { poseAt } from "../src/analysis/pose/at";
 import type { AnalysisResult } from "../src/analysis/core";
 
 type P = [number, number];
@@ -44,8 +45,8 @@ for (const [name, marks] of Object.entries(truth)) {
   const track = (JSON.parse(readFileSync(file, "utf8")) as AnalysisResult).pose!.track;
   const s = { person: 0, personOf: 0, body: 0, bodyOf: 0, halves: 0, halvesOf: 0, claimed: 0, wrong: 0, air: 0, airOf: 0 };
   for (const m of marks) {
-    const f = track.frames.reduce((a, b) => (Math.abs(b.time - m.time) < Math.abs(a.time - m.time) ? b : a), track.frames[0]);
-    const near = f && Math.abs(f.time - m.time) < 0.12 ? f : null;
+    // Exactly what the test page draws on this frame
+    const near = poseAt(track, m.time);
     let note = "";
     let ok = false;
     if (m.hip) {

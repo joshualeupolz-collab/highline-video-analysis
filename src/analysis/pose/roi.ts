@@ -43,20 +43,6 @@ export function cropFromPose(
   return squareCrop((x0 + x1) / 2, (y0 + y1) / 2, size, width, height, Number.isFinite(tilt) ? tilt : 0);
 }
 
-/** Crop around the motion focus (gray-frame coordinates scaled to video pixels). */
-export function cropFromMotion(
-  focusX: number,
-  focusY: number,
-  grayWidth: number,
-  width: number,
-  height: number,
-  fraction = 0.5,
-): Crop | null {
-  if (!Number.isFinite(focusX) || !Number.isFinite(focusY)) return null;
-  const k = width / grayWidth;
-  return squareCrop(focusX * k, focusY * k, fraction * Math.min(width, height), width, height);
-}
-
 /** Maps a point given in crop coordinates (0..1) back to video pixels. */
 export function fromCrop(crop: Crop, u: number, v: number): [number, number] {
   const a = (crop.angle * Math.PI) / 180;

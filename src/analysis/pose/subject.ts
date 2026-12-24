@@ -32,6 +32,8 @@ export interface SubjectChoice {
   people: Person[];
   /** Is the first one clearly the main person? If not, better ask. */
   clear: boolean;
+  /** Asked again, because nobody was found where the user pointed. */
+  missed?: boolean;
 }
 
 /** A click of the user: this person is meant. Frame-width units, seconds. */
@@ -142,12 +144,14 @@ export async function personAt(
   const time = await feed.seek(click.time);
   const near = (b: PersonBox) => Math.hypot(Math.max(0, Math.abs(click.x - b.x) - b.w / 2), Math.max(0, Math.abs(click.y - b.y) - b.h / 2));
   let boxes: PersonBox[] = [];
-  // Whole frame first, then closer and closer around the click for tiny people
+  let hit: PersonBox | undefined;
+  // Whole frame first, then closer and closer around the click for tiny people. A finger is not
+  // precise: the nearest person within reach counts.
   for (const size of [0, 0.6, 0.35, 0.2]) {
     boxes = detector.detect(size ? [{ x: click.x, y: click.y, size: size * Math.min(1, H) }] : coverTiles(feed.width, feed.height));
-    if (boxes.some((b) => near(b) < 0.02)) break;
+    hit = boxes.filter((b) => near(b) < 0.04).sort((a, b) => near(a) - near(b) || a.w * a.h - b.w * b.h)[0];
+    if (hit) break;
   }
-  const hit = boxes.filter((b) => near(b) < 0.02).sort((a, b) => a.w * a.h - b.w * b.h)[0];
   if (!hit) return null;
   const all = [...frames.filter((f) => Math.abs(f.time - time) > 1e-3), { time, boxes, camera: [0, 0] as [number, number] }];
   const person = chooseSubject(all, H).people.find((p) => p.sightings.some((s) => s.box === hit));

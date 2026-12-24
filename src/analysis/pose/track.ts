@@ -36,6 +36,8 @@ export interface TrackOptions {
   jumpWeight: number;
   turnWeight: number;
   boneWeight: number;
+  /** Extra cost of an upside-down pose. */
+  invertedCost: number;
   /** A joint further than this (torso lengths) from the mean of its neighbours in time is dropped. */
   outlier: number;
   /** Longest gap (seconds) filled by interpolation. */
@@ -52,6 +54,7 @@ export const defaultTrackOptions: TrackOptions = {
   jumpWeight: 2,
   turnWeight: 6,
   boneWeight: 1.5,
+  invertedCost: 0.4,
   outlier: 0.6,
   maxGap: 0.6,
 };
@@ -177,7 +180,9 @@ export function trackPoses(samples: PoseSample[], options: Partial<TrackOptions>
       bone += Math.abs(Math.log(Math.max(1e-6, Math.hypot(pa[0] - pb[0], pa[1] - pb[1])) / boneLen[i]));
       n++;
     });
-    return (1 - c.vis) + o.boneWeight * (n ? bone / n : 1) + (c.swapped ? 0.05 : 0);
+    // Upright people are far more common, and the model sometimes sees them the wrong way up
+    const inverted = Math.abs(((c.body.angle + 540) % 360) - 180) > 110 ? o.invertedCost : 0;
+    return (1 - c.vis) + o.boneWeight * (n ? bone / n : 1) + (c.swapped ? 0.05 : 0) + inverted;
   };
 
   const transCost = (a: (typeof cands)[number][number], b: (typeof cands)[number][number], dt: number) => {

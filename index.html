@@ -23,7 +23,12 @@
 
     <main id="main" hidden>
       <div id="stage" class="player">
-        <div class="screen">
+        <div id="pickBar" class="pickbar" role="status" hidden>
+          <span id="pickText"></span>
+          <button data-act="pick-other" id="pickOther">Other moment</button>
+          <button data-act="pick-skip" id="pickSkip"></button>
+        </div>
+        <div id="screen" class="screen">
           <video id="video" playsinline muted preload="auto"></video>
           <canvas id="overlay" aria-hidden="true"></canvas>
         </div>
@@ -81,6 +86,7 @@
 
       <div class="row controls">
         <button data-act="analyze" class="primary">Run automatic analysis</button>
+        <button data-act="pick" id="pickBtn">Choose person…</button>
         <label>speed
           <select id="analysisRate">
             <option value="1">1× (slowest)</option>
@@ -101,7 +107,7 @@
         </select>
         <label class="check"><input id="showVideo" type="checkbox" checked /> Show video</label>
         <label class="check"><input id="skeleton" type="checkbox" checked /> Show skeleton</label>
-        <label class="check"><input id="showLine" type="checkbox" checked /> Show line (experimental)</label>
+        <label class="check"><input id="showLine" type="checkbox" checked /> Show line</label>
         <label class="check"><input id="blind" type="checkbox" /> Hide automatic points (mark blind)</label>
         <span id="status" class="mono"></span>
       </div>
@@ -127,8 +133,11 @@
     <details class="help">
       <summary>How to use</summary>
       <ul>
-        <li>The dashed yellow line is the tensioned line as the analysis sees it (experimental). Bright = seen in
-          this frame, faint = not seen here, direction carried over from the rest of the video.</li>
+        <li>The analysis follows <b>one person</b> through the whole video. It first looks who is in the video; if it
+          is not clear who is meant, it asks: tap the person in the picture. With <b>Choose person…</b> you can
+          choose (or change) the person yourself.</li>
+        <li>The dashed yellow line is the tensioned line, starting at the feet, hands or hips, whatever touches it.
+          Bright = seen in this frame, faint = hidden here, calculated from the rest of the video.</li>
         <li><b>V</b> or ◐ hides the video and shows only the stick figure (and the line).</li>
         <li><b>F</b> or ⛶ switches to full screen; the skeleton, the buttons and all keys keep working there.</li>
         <li>Step through the video and press <b>M</b> (or the green button) at every bottom dead center (lowest point

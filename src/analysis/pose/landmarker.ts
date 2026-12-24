@@ -1,7 +1,7 @@
 /**
- * Browser pose tracking with MediaPipe Pose Landmarker. Runs the model on a square crop around the
- * athlete (from the previous pose, else from the motion analysis, else the whole frame), which
- * finds people much smaller than the model would on the full frame.
+ * Browser pose tracking with MediaPipe Pose Landmarker, for one person per video. First it is
+ * settled who that is (`findSubject`); then the pose model runs on a square crop around that person
+ * (predicted from the last poses, else from the person detector).
  */
 import type { FrameFeed } from "../frameFeed";
 import type { FrameMotion } from "../types";
@@ -133,12 +133,13 @@ export async function createLandmarker(o: PoseOptions): Promise<Landmarker> {
 }
 
 /**
- * Decides whom to follow, then runs the pose model over the whole video on that one person.
+ * Runs the pose model over the whole video on one person, `subject` (from `findSubject`).
  * `motions` gives the camera movement.
  */
 export async function trackPose(
   feed: FrameFeed,
   motions: FrameMotion[],
+  subject: Subject,
   options: Partial<PoseOptions> = {},
 ): Promise<PoseTrack> {
   const o = { ...defaultPoseOptions, ...options };
@@ -161,11 +162,13 @@ export async function trackPose(
   const samples: PoseSample[] = [];
   const lineObs: LineObservation[] = [];
 
-  // Who is meant?
-  const detector = await createPersonDetector(feed, { wasmBases: o.wasmBases, detectorUrls: o.detectorUrls, minScore: 0.2 });
-  const subject = await decideSubject(feed, detector, motions, o);
-
-  const run = (crop: Crop): number[] | null => {
+  const { detector } = subject;
+  /**
+   * Runs the pose model on a crop. With `only`, everything around that box is painted gray and the
+   * contrast is raised: the model then finds small people it otherwise misses in front of trees
+   * (or takes someone else for).
+   */
+  const run = (crop: Crop, only: PersonBox | null = null): number[] | null => {
     const S = o.inputSize;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = "#000";
@@ -176,6 +179,21 @@ export async function trackPose(
     ctx.rotate((-crop.angle * Math.PI) / 180);
     ctx.translate(-crop.cx, -crop.cy);
     ctx.drawImage(image, 0, 0, W, H);
+    if (only) {
+      ctx.globalCompositeOperation = "overlay";
+      ctx.globalAlpha = 0.6;
+      ctx.drawImage(image, 0, 0, W, H);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
+      const w = 1.4 * only.w * W;
+      const h = 1.4 * only.h * W;
+      const far = 4 * crop.size;
+      ctx.beginPath();
+      ctx.rect(crop.cx - far, crop.cy - far, 2 * far, 2 * far);
+      ctx.rect(only.x * W - w / 2, only.y * W - h / 2, w, h);
+      ctx.fillStyle = "#777";
+      ctx.fill("evenodd");
+    }
     const res = landmarker.detect(canvas);
     const lm = res.landmarks[0];
     if (!lm) return null;
@@ -195,6 +213,8 @@ export async function trackPose(
   lineCanvas.width = lineW;
   lineCanvas.height = lineH;
   const lineCtx = lineCanvas.getContext("2d", { willReadFrequently: true })!;
+  // Average all pixels when shrinking: a thin line must not fall between the samples
+  lineCtx.imageSmoothingQuality = "high";
   const observer = new LineObserver();
   const path = cameraPath(motions, o.grayWidth);
   // Typical torso length: a foreshortened torso in one frame must not change the scale of the search
@@ -222,6 +242,26 @@ export async function trackPose(
   const seen: { time: number; box: PersonBox }[] = [];
   const minCrop = 1.2 * subject.height * W;
 
+  /** Looks for the subject with the person detector. */
+  const look = (time: number, recent: typeof last): PersonBox | null => {
+    const at = recent ? centreOf(recent.points) : null;
+    const before = seen[seen.length - 1];
+    let near: { x: number; y: number; time: number } | null = null;
+    if (recent && at) {
+      const dt = time - recent.time;
+      near = { x: at[0] + velocity.x * dt, y: at[1] + velocity.y * dt, time };
+    } else if (before) near = { x: before.box.x, y: before.box.y, time: before.time };
+    let box: PersonBox | null = null;
+    // Close to the expected place first (bigger in the picture, quicker), else everywhere
+    if (near && time - near.time < 0.6) {
+      const size = Math.min(Math.max(4 * subject.height, 0.3), Math.min(1, H / W));
+      box = subject.pick(detector.detect([{ x: near.x, y: near.y, size }]), near, time);
+    }
+    if (!box && !recent) box = subject.pick(detector.detect(coverTiles(W, H)), near, time);
+    if (box) seen.push({ time, box });
+    return box;
+  };
+
   try {
     await feed.play(
       (time) => {
@@ -231,26 +271,13 @@ export async function trackPose(
 
         // Look for the subject: regularly as a check, and always when not tracking or unsure
         let box: PersonBox | null = null;
-        if (!recent || unsure || time - checkedAt >= o.checkEvery) {
+        const inverted = !!recent && isInverted(recent.points);
+        if (!recent || unsure || time - checkedAt >= (inverted ? 0.35 * o.checkEvery : o.checkEvery)) {
           checkedAt = time;
+          box = look(time, recent);
+          // The pose sits somewhere else: it slipped onto another person or the background
           const at = recent ? centreOf(recent.points) : null;
-          const before = seen[seen.length - 1];
-          let near: { x: number; y: number; time: number } | null = null;
-          if (recent && at) {
-            const dt = time - recent.time;
-            near = { x: at[0] + velocity.x * dt, y: at[1] + velocity.y * dt, time };
-          } else if (before) near = { x: before.box.x, y: before.box.y, time: before.time };
-          // Close to the expected place first (bigger in the picture, quicker), else everywhere
-          if (near && time - near.time < 0.6) {
-            const size = Math.min(Math.max(4 * subject.height, 0.3), Math.min(1, H / W));
-            box = subject.pick(detector.detect([{ x: near.x, y: near.y, size }]), near, time);
-          }
-          if (!box && !recent) box = subject.pick(detector.detect(coverTiles(W, H)), near, time);
-          if (box) {
-            seen.push({ time, box });
-            // The pose sits somewhere else: it slipped onto another person or the background
-            if (at && recent && !inside(at, box, 0.25)) recent = null;
-          }
+          if (box && at && !inside(at, box, 0.25)) recent = null;
         }
 
         const crops: [PoseCandidate["source"], Crop][] = [];
@@ -264,11 +291,6 @@ export async function trackPose(
             crops.push(["track", predicted]);
             // Second look: upright crop (the model knows upright people best), or a wider one
             crops.push(["track", Math.abs(predicted.angle) > 25 ? { ...predicted, angle: 0 } : { ...predicted, size: Math.min(predicted.size * 1.4, Math.min(W, H)) }]);
-          }
-        } else if (box) {
-          const side = Math.max(box.w, box.h) * W;
-          for (const [k, angle] of [[2.2, 0], [1.6, 0], [2.2, 180]]) {
-            crops.push(["person", squareCrop(box.x * W, box.y * W, Math.max(k * side, minCrop), W, H, angle)]);
           }
         }
         // Second look only when the first does not fit the prediction (saves about half the time)
@@ -299,14 +321,36 @@ export async function trackPose(
           return Math.hypot(centre[0] - before[0] - velocity.x * dt, centre[1] - before[1] - velocity.y * dt) < 0.5 * subject.height;
         };
         const candidates: PoseCandidate[] = [];
+        let fits = false;
         for (const [source, crop] of crops) {
           const points = run(crop);
           if (!points || !plausible(points, box, recent)) continue;
           candidates.push({ points, source });
-          if (fitsPrediction(points)) break;
+          if ((fits = fitsPrediction(points))) break;
+        }
+        // Not (clearly) found where expected: look at the detected person alone. An upside-down body
+        // is checked upright now and then, because the model also "finds" upright people the wrong
+        // way up in a turned crop and would then stay with that.
+        const check = !fits || (inverted && checkedAt === time);
+        if (check) {
+          if (!box && checkedAt < time) {
+            checkedAt = time;
+            box = look(time, recent);
+          }
+          if (box) {
+            const side = Math.max(box.w, box.h) * W;
+            const crops = [[2.8, 0], [2.2, 0], [3.4, 0], [2.2, 180]];
+            for (const [k, angle] of inverted ? [crops[0], crops[3], crops[1]] : crops) {
+              if (angle && !inverted && candidates.length) break;
+              const points = run(squareCrop(box.x * W, box.y * W, k * side, W, H, angle), box);
+              if (!points || !plausible(points, box, recent)) continue;
+              candidates.push({ points, source: "person" });
+              if ((fits = fitsPrediction(points))) break;
+            }
+          }
         }
         samples.push({ time, candidates });
-        const unclear = !candidates.length || !fitsPrediction(candidates[candidates.length - 1].points) || candidates.length > 1;
+        const unclear = !fits || candidates.length > 1;
         // Sample densely where it gets unclear, but not for long: a body that stays hard to see
         // does not get clearer with more samples
         unsure = unclear;
@@ -346,6 +390,14 @@ export async function trackPose(
           pick = candidates.reduce((a, b) => (meanVis(b.points) > meanVis(a.points) ? b : a));
           velocity = { x: 0, y: 0, turn: 0 };
         }
+        // The upright pose wins over an upside-down one that is not clearer
+        if (inverted && isInverted(pick.points)) {
+          const upright = candidates.filter((c) => !isInverted(c.points)).sort((a, b) => meanVis(b.points) - meanVis(a.points))[0];
+          if (upright && meanVis(upright.points) >= Math.max(0.55, meanVis(pick.points) - 0.05)) {
+            pick = upright;
+            velocity = { x: 0, y: 0, turn: 0 };
+          }
+        }
         last = { time, points: pick.points };
         const torsoLen = poseFeatures({ time, points: pick.points, source: "track" }).scale || 0.1;
         if (Math.abs(velocity.turn) > o.denseTurn || Math.hypot(velocity.x, velocity.y) / torsoLen > o.denseSpeed) {
@@ -363,7 +415,6 @@ export async function trackPose(
     );
   } finally {
     landmarker.close();
-    detector.close();
   }
   dropStrays(samples, seen);
 
@@ -379,7 +430,9 @@ export async function trackPose(
   return { keypoints: KEYPOINTS, videoWidth: W, videoHeight: H, frames, sampled, missed, dense, subject: { ...subject.info, seen: seen.map(({ time, box: b }) => ({ time: round(time, 3), x: round(b.x), y: round(b.y), w: round(b.w), h: round(b.h) })) } };
 }
 
-interface Subject {
+/** The person to follow. */
+export interface Subject {
+  detector: PersonDetector;
   /** Typical body height (frame-width units). */
   height: number;
   info: Omit<SubjectInfo, "seen">;
@@ -387,27 +440,44 @@ interface Subject {
   pick(boxes: PersonBox[], near: { x: number; y: number; time: number } | null, now?: number): PersonBox | null;
 }
 
-/** Finds the people in the video and settles whom to follow: the user's click, a clear main person, or by asking. */
-async function decideSubject(feed: FrameFeed, detector: PersonDetector, motions: FrameMotion[], o: PoseOptions): Promise<Subject> {
-  const path = cameraPath(motions, o.grayWidth);
-  const camera = (t: number): [number, number] => [0, cameraAt(path, t).camY];
-  const frames = await findPeople(feed, detector, { count: o.peopleFrames, camera, signal: o.signal });
+/**
+ * Finds the people in the video and settles whom to follow: the person the user pointed at, the
+ * clear main person, or the one the user picks when asked. Close `detector` when done.
+ */
+export async function findSubject(feed: FrameFeed, options: Partial<PoseOptions> = {}): Promise<Subject> {
+  const o = { ...defaultPoseOptions, ...options };
+  const detector = await createPersonDetector(feed, { wasmBases: o.wasmBases, detectorUrls: o.detectorUrls, minScore: 0.2 });
+  try {
+    return await decideSubject(feed, detector, o);
+  } catch (err) {
+    detector.close();
+    throw err;
+  }
+}
+
+async function decideSubject(feed: FrameFeed, detector: PersonDetector, o: PoseOptions): Promise<Subject> {
+  const frames = await findPeople(feed, detector, { count: o.peopleFrames, signal: o.signal, onProgress: o.onProgress });
   const choice = chooseSubject(frames, feed.height / feed.width);
   let person: Person | null = null;
   let by: SubjectInfo["by"] = "auto";
-  const click = o.subject ?? (!choice.clear && o.chooseSubject ? await o.chooseSubject(choice) : null);
-  if (click) {
+  let click = o.subject ?? (!choice.clear && o.chooseSubject ? await o.chooseSubject(choice) : null);
+  while (click) {
     person = await personAt(feed, detector, frames, click);
-    by = "user";
+    if (person) by = "user";
+    if (person || !o.chooseSubject) break;
+    click = await o.chooseSubject({ ...choice, missed: true });
   }
   if (!person) {
     person = choice.people[0] ?? null;
     by = !person ? "none" : choice.clear ? "auto" : "guess";
   }
-  const others = choice.people.filter((p) => p !== person && p.sightings.length >= 2 && sameLook(p.look, person?.look ?? p.look) < 0.97);
+  // Other people: seen together with the subject, or looking clearly different
+  const together = (p: Person) => p.sightings.some((q) => person?.sightings.some((r) => r.time === q.time));
+  const others = choice.people.filter((p) => p !== person && p.sightings.length >= 2 && (together(p) || sameLook(p.look, person?.look ?? p.look) < 0.8));
   const heights = person?.sightings.map((s) => Math.max(s.box.w, s.box.h)).sort((a, b) => a - b) ?? [];
   const height = heights.length ? heights[heights.length >> 1] : 0.25;
   return {
+    detector,
     height,
     info: { by, people: choice.people.filter((p) => p.sightings.length >= 2).length },
     pick(boxes, near, now) {
@@ -416,9 +486,9 @@ async function decideSubject(feed: FrameFeed, detector: PersonDetector, motions:
       for (const b of boxes) {
         const like = person ? sameLook(b.look, person.look) : 0.7;
         const other = Math.max(0, ...others.map((p) => sameLook(b.look, p.look)));
-        if (like < 0.5 || other > like + 0.05) continue;
+        if (like < 0.45 || other > like + 0.04) continue;
         const size = Math.max(b.w, b.h) / height;
-        let score = like * (0.5 + 0.5 * b.score) * Math.exp(-Math.abs(Math.log(size)));
+        let score = like * Math.exp(-6 * Math.max(0, other + 0.05 - like)) * (0.5 + 0.5 * b.score) * Math.exp(-Math.abs(Math.log(size)));
         if (near) {
           // Within reach of the expected place: about a body height, more the longer ago it was
           const d = Math.hypot(b.x - near.x, b.y - near.y) / height;
@@ -458,6 +528,10 @@ function dropStrays(samples: PoseSample[], seen: { time: number; box: PersonBox 
       return p && Math.hypot(p[0] - x, p[1] - y) < reach;
     });
   }
+}
+
+function isInverted(points: number[]): boolean {
+  return Math.abs(poseFeatures({ time: 0, points, source: "track" }).tilt) > 100;
 }
 
 function meanVis(points: number[]): number {

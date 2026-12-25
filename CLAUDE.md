@@ -83,7 +83,9 @@ The app stores "one video + a list of cut points" and has a cutting module witho
 
 ---
 
-## Status in this repository (2026-10-13)
+## Status in this repository
+
+**Current state = round 9 at the end of this list. Rounds before it describe work that is stopped or replaced.**
 
 - Test videos are in `videos/` (`video-01.mp4` … `video-08.mp4`, see `videos/README.md`).
   Hand-marked BDCs go next to them as `video-XX.bdc.json`.
@@ -300,10 +302,27 @@ The app stores "one video + a list of cut points" and has a cutting module witho
     sample. All 9 videos together about 33 % faster, video-09 39 %. Halves claimed but wrong 3 → 6 of 117.
   - The pose model runs on GPU or CPU, whichever is faster in a short test at the start (a weak GPU loses).
     The status line and `pose.track.work` say how long person / pose / line took: ask for these from phones.
-- **Privacy (decide before the app uses it):** MediaPipe Tasks sends usage statistics (task type,
+- **Round 9 – only the bounces, rebuilt (2026-12-25, owner: bounces random and different on phone and laptop;
+    analysis lost after the screen was off; stop body pose and line, maybe again in 2–3 years):**
+  - **Stopped:** body pose, line, choosing a person. The page no longer loads MediaPipe. The code is still in
+    `src/analysis/pose/` but unused; its evaluation scripts and page parts are in git before this round. Do not continue it unless asked.
+  - **Why results differed:** frames were grabbed from a *playing* video, so every device and run saw others. Now `exactFrames.ts` reads the file (WebCodecs via
+    `mediabunny`), always a fixed 15 frames/s grid, brightness plane shrunk by our own code. Fallback: stepping a `<video>` through the same grid.
+    Both ways gave the same points in 7 compared videos (≤ 0.054 s apart, one extra point in video-01).
+  - **Why the bounces were wrong:** the old method found only 89 of 110 marks, 77 % of its suggestions right. Frame-to-frame motion vanishes at the turning
+    points, and the camera estimate locked onto the athlete.
+  - **New method** (`src/analysis/bounce/`): `camera.ts` camera shift by vote of picture tiles; `track.ts` background = median of
+    camera-aligned frames up to ±2.4 s, what differs is followed by Viterbi, height = its position + camera path; `pick.ts` period by
+    autocorrelation, then the best regular sequence of deep bottoms.
+  - **Results (±0.3 s):** page in headless Chromium 108/110, nothing wrong added; `npm run evaluate` (ffmpeg) 106/110, 1 extra;
+    `npm run evaluate:variants` (5 versions of each video) 525/537, 3 extra. Changing 11 settings one by one gave 517–526, so they are uncritical.
+    **But** it was developed on these 9 videos, 6 of them marked by the assistant; no fresh video was kept back.
+  - **Speed:** 73 s of video in 16 s, 30 s in 7 s (headless desktop Chromium). With the CPU slowed down 4×: 14 s of video in 36 s.
+    Real phones not measured. Finished results are kept in local storage.
+  - **Known weak spots:** the measured spot is not always the athlete. When the camera follows (video-05) it can sit on the background; the times
+    are still right because the height is then mostly the camera path. A camera that follows badly *and* a wrong spot would fail.
+    Missed: falling into the leash (video-01, 48.9 s), bottoms right before a cut (video-07).
+  - **Not tested:** H.264 in a browser (the test Chromium has no decoder; tests used VP8 / VP9), real phones, HDR iPhone videos.
+  - **Next:** results from the owner's phone and laptop on *new* videos; then auto-cut.
+- **For the stopped pose work only – privacy:** MediaPipe Tasks sends usage statistics (task type,
   timings; no images) to `https://odml.pa.googleapis.com/v1/log` and has no switch to turn that off.
-- Model files: `.task` from `./mediapipe/`, else the same model as base64 JSON
-  (`./mediapipe/pose_landmarker_<m>.json`, for hosts that do not serve `.task`, e.g. the claude.ai
-  artifact of the test page), else Google's model CDN.
-- **Next:** measure speed on phones; collect trick names per bounce; use pose to drop false BDCs
-  (needs more marked videos with tricks at the top); line contact while sitting / lying, "in the air" state.

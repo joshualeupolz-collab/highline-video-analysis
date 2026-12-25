@@ -4,6 +4,8 @@
  */
 import { spawn } from "node:child_process";
 import { execFileSync } from "node:child_process";
+import { BOUNCE_FPS, BOUNCE_SIZE, bouncesOf, HeightTracker } from "../src/analysis/core";
+import { graySize } from "../src/analysis/exactFrames";
 import type { GrayFrame } from "../src/analysis/types";
 
 export function probeSize(file: string): { width: number; height: number } {
@@ -39,4 +41,16 @@ export async function* grayFrames(file: string, fps: number, width: number): Asy
       index++;
     }
   }
+}
+
+/** The bounce analysis on a local file, as in the browser. */
+export async function analyzeVideo(file: string) {
+  const size = probeSize(file);
+  const tracker = new HeightTracker();
+  let duration = 0;
+  for await (const frame of grayFrames(file, BOUNCE_FPS, graySize(size.width, size.height, BOUNCE_SIZE).width)) {
+    tracker.push(frame);
+    duration = frame.time + 1 / BOUNCE_FPS;
+  }
+  return bouncesOf(tracker.finish(), duration);
 }

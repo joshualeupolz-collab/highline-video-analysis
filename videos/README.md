@@ -15,10 +15,12 @@ Hand-marked bottom dead centers go next to each video as `video-XX.bdc.json` (sa
 | video-08.mp4 | SaveVid.Net_AQPx6ypN3fr8nNVEldsszZ-dtMp1IUD-HH0HdCWbLktYAONO_vma_cHhUXd8Hq05pm748npTzXRKL9USG-jt7Fh4LV3mwPuVsam5yko.mp4 |
 | video-09.mp4 | 4_5900103042459508508.mp4 |
 
+The marks of videos 01, 04 and 05 are the owner's. Those with a `by` field (02, 03, 06–09) were made by the assistant
+from height-over-time pictures. `optional` lists bottoms cut off by the start, the end or a cut; they count neither way.
+
 Notes: video-01 (tight telephoto) and video-07 contain cuts; video-02 starts with a short dark intro;
 video-04 and video-06 are filmed with a (nearly) fixed camera.
 
 `line-truth.json` holds hand marks for single frames of all videos (126 in total): where the line is
 touched (`via`: feet, hands, other body part, none = in the air), the contact point, a far point on
-each visible half of the line, and the athlete's head and hip. Units: frame widths. Used by
-`npm run evaluate:line -- <dir with .auto.json files>`.
+each visible half of the line, and the athlete's head and hip. Units: frame widths. From the stopped body / line work.

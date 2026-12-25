@@ -1,4 +1,6 @@
 // DOM-free part of the analysis (usable in Node and Web Workers).
+export { bouncesOf, BOUNCE_FPS, BOUNCE_SIZE } from "./bounce";
+export { HeightTracker } from "./bounce/track";
 export { MotionTracker, defaultMotionOptions } from "./motion";
 export type { MotionOptions } from "./motion";
 export { detectCutPoints, defaultDetectOptions } from "./detect";

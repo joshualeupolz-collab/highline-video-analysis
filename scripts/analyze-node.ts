@@ -5,9 +5,7 @@
  *   npm run analyze -- videos/*.mp4
  */
 import { writeFileSync } from "node:fs";
-import { detectCutPoints, MotionTracker } from "../src/analysis/core";
-import type { FrameMotion } from "../src/analysis/core";
-import { grayFrames } from "./frames-node";
+import { analyzeVideo } from "./frames-node";
 
 const files = process.argv.slice(2);
 if (!files.length) {
@@ -16,15 +14,7 @@ if (!files.length) {
 }
 for (const file of files) {
   const started = Date.now();
-  const tracker = new MotionTracker();
-  const motions: FrameMotion[] = [];
-  let duration = 0;
-  for await (const frame of grayFrames(file, 15, 160)) {
-    duration = frame.time;
-    const m = tracker.push(frame);
-    if (m) motions.push(m);
-  }
-  const result = detectCutPoints(motions, duration);
+  const result = await analyzeVideo(file);
   const out = file.replace(/\.[^.]+$/, ".auto.json");
   writeFileSync(out, JSON.stringify(result));
   const cps = result.cutPoints.map((c) => c.time.toFixed(2)).join(" ");

@@ -8,7 +8,7 @@ import type { FrameMotion } from "../types";
 import { cameraAt, cameraPath } from "./camera";
 import { firstReachable, loadModel } from "./assets";
 import { poseBox, poseFeatures } from "./features";
-import { coverTiles, createPersonDetector, sameLook, type PersonBox, type PersonDetector } from "./person";
+import { coverTiles, createPersonDetector, sameLook, type PersonBox, type PersonDetector, type Tile } from "./person";
 import { fillLines, trackLine } from "./line";
 import { LineObserver, type LineObservation } from "./lineObserver";
 import { lineImage } from "./lineRays";
@@ -23,10 +23,11 @@ export interface PoseOptions {
   /** Pose samples per second of video in calm phases. */
   fps: number;
   /**
-   * Samples per second while the body turns fast, moves fast or is hard to recognise: then every
-   * frame (or `denseFps`) is analysed for at least `denseHold` seconds.
+   * Samples per second while the body turns or moves fast (every frame), and while it is hard to
+   * recognise; for at least `denseHold` seconds.
    */
   denseFps: number;
+  unclearFps: number;
   denseHold: number;
   /** Turn rate (degrees per second) and centre speed (torso lengths per second) that switch to dense sampling. */
   denseTurn: number;
@@ -53,6 +54,8 @@ export interface PoseOptions {
   chooseSubject?: (choice: SubjectChoice) => Promise<SubjectPoint | null>;
   /** Seconds between checks that the tracked pose is still the right person. */
   checkEvery: number;
+  /** The same while the pose is unsure. */
+  checkUnsure: number;
   /** Width of the gray frames used by the motion analysis. */
   grayWidth: number;
   minConfidence: number;
@@ -75,6 +78,7 @@ const VERSION = "1.0.1";
 export const defaultPoseOptions: PoseOptions = {
   fps: 10,
   denseFps: 30,
+  unclearFps: 15,
   denseHold: 0.4,
   denseTurn: 300,
   denseSpeed: 12,
@@ -93,6 +97,7 @@ export const defaultPoseOptions: PoseOptions = {
   ],
   peopleFrames: 24,
   checkEvery: 0.4,
+  checkUnsure: 0.12,
   inputSize: 256,
   padding: 2,
   grayWidth: 160,
@@ -108,7 +113,7 @@ type Landmarker = {
   close(): void;
 };
 
-export async function createLandmarker(o: PoseOptions): Promise<Landmarker> {
+export async function createLandmarker(o: PoseOptions, warm: CanvasImageSource): Promise<{ landmarker: Landmarker; delegate: "GPU" | "CPU" }> {
   const { FilesetResolver, PoseLandmarker } = await import("@mediapipe/tasks-vision");
   const wasmBase = await firstReachable(o.wasmBases, (u) => `${u}/vision_wasm_internal.js`);
   const model = await loadModel(o.modelUrls(o.model));
@@ -122,14 +127,36 @@ export async function createLandmarker(o: PoseOptions): Promise<Landmarker> {
       minPosePresenceConfidence: o.minConfidence,
       minTrackingConfidence: o.minConfidence,
     });
+  // Also warms up: the first inference (GPU shader compilation) can take seconds
+  const speed = (l: Landmarker) => {
+    l.detect(warm);
+    l.detect(warm);
+    const started = performance.now();
+    for (let i = 0; i < 3; i++) l.detect(warm);
+    return (performance.now() - started) / 3;
+  };
+  let gpu: Landmarker | null = null;
+  let gpuMs = Infinity;
   if (o.delegate === "GPU") {
     try {
-      return (await make("GPU")) as unknown as Landmarker;
+      gpu = (await make("GPU")) as unknown as Landmarker;
+      gpuMs = speed(gpu);
+      if (gpuMs < 40) return { landmarker: gpu, delegate: "GPU" };
     } catch {
       /* no WebGL2: use the CPU */
+      gpu?.close();
+      gpu = null;
     }
   }
-  return (await make("CPU")) as unknown as Landmarker;
+  // A weak GPU can be slower than the CPU: take the faster one
+  const cpu = (await make("CPU")) as unknown as Landmarker;
+  if (gpu && gpuMs <= speed(cpu)) {
+    cpu.close();
+    return { landmarker: gpu, delegate: "GPU" };
+  }
+  if (!gpu) speed(cpu);
+  gpu?.close();
+  return { landmarker: cpu, delegate: "CPU" };
 }
 
 /**
@@ -144,25 +171,30 @@ export async function trackPose(
 ): Promise<PoseTrack> {
   const o = { ...defaultPoseOptions, ...options };
   const { image, width: W, height: H } = feed;
-  const landmarker = await createLandmarker(o);
-  // Warm up before playing: the first inference (GPU shader compilation) can take seconds
-  {
-    const warm = document.createElement("canvas");
-    warm.width = o.inputSize;
-    warm.height = o.inputSize;
-    const wctx = warm.getContext("2d")!;
-    if (!(image instanceof HTMLVideoElement) || image.readyState >= 2) wctx.drawImage(image, 0, 0, o.inputSize, o.inputSize);
-    landmarker.detect(warm);
-    landmarker.detect(warm);
-  }
+  const warm = document.createElement("canvas");
+  warm.width = o.inputSize;
+  warm.height = o.inputSize;
+  if (!(image instanceof HTMLVideoElement) || image.readyState >= 2) warm.getContext("2d")!.drawImage(image, 0, 0, o.inputSize, o.inputSize);
+  let { landmarker, delegate } = await createLandmarker(o, warm);
   const canvas = document.createElement("canvas");
   canvas.width = o.inputSize;
   canvas.height = o.inputSize;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+  // On the GPU the crop must stay there: reading video frames back is slow on phones
+  const ctx = canvas.getContext("2d", { willReadFrequently: delegate === "CPU" })!;
   const samples: PoseSample[] = [];
   const lineObs: LineObservation[] = [];
 
-  const { detector } = subject;
+  /** Milliseconds and number of calls per kind of work, to see where a slow device spends its time. */
+  const work: Record<string, { ms: number; calls: number }> = {};
+  const timed = <T>(kind: string, run: () => T): T => {
+    const started = performance.now();
+    const result = run();
+    const w = (work[kind] ??= { ms: 0, calls: 0 });
+    w.ms += performance.now() - started;
+    w.calls++;
+    return result;
+  };
+  const detector = { detect: (tiles: Tile[]) => timed("person", () => subject.detector.detect(tiles)) };
   /**
    * Runs the pose model on a crop. With `only`, everything around that box is painted gray and the
    * contrast is raised: the model then finds small people it otherwise misses in front of trees
@@ -194,7 +226,7 @@ export async function trackPose(
       ctx.fillStyle = "#777";
       ctx.fill("evenodd");
     }
-    const res = landmarker.detect(canvas);
+    const res = timed("pose", () => landmarker.detect(canvas));
     const lm = res.landmarks[0];
     if (!lm) return null;
     const points: number[] = [];
@@ -233,10 +265,12 @@ export async function trackPose(
   let last: { time: number; points: number[] } | null = null;
   let velocity = { x: 0, y: 0, turn: 0 };
   let denseUntil = -1;
+  let closerUntil = -1;
   let clearAt = -Infinity;
   let unsure = false;
   let currentTime = 0;
   let dense = 0;
+  let viaPerson = false;
   let checkedAt = -Infinity;
   /** Where the person detector saw the subject. */
   const seen: { time: number; box: PersonBox }[] = [];
@@ -263,16 +297,17 @@ export async function trackPose(
   };
 
   try {
+    await subject.detector.ready();
     await feed.play(
       (time) => {
         currentTime = time;
-        if (time < denseUntil) dense++;
+        if (time < Math.max(denseUntil, closerUntil)) dense++;
         let recent = last && time - last.time < 0.6 ? last : null;
 
         // Look for the subject: regularly as a check, and always when not tracking or unsure
         let box: PersonBox | null = null;
         const inverted = !!recent && isInverted(recent.points);
-        if (!recent || unsure || time - checkedAt >= (inverted ? 0.35 * o.checkEvery : o.checkEvery)) {
+        if (!recent || time - checkedAt >= (unsure ? o.checkUnsure : Infinity) || time - checkedAt >= (inverted ? 0.35 * o.checkEvery : o.checkEvery)) {
           checkedAt = time;
           box = look(time, recent);
           // The pose sits somewhere else: it slipped onto another person or the background
@@ -322,6 +357,8 @@ export async function trackPose(
         };
         const candidates: PoseCandidate[] = [];
         let fits = false;
+        // The plain crop failed last time: one try is enough before the detected person is looked at alone
+        if (viaPerson) crops.length = Math.min(crops.length, 1);
         for (const [source, crop] of crops) {
           const points = run(crop);
           if (!points || !plausible(points, box, recent)) continue;
@@ -333,7 +370,12 @@ export async function trackPose(
         // way up in a turned crop and would then stay with that.
         const check = !fits || (inverted && checkedAt === time);
         if (check) {
-          if (!box && checkedAt < time) {
+          const before = seen[seen.length - 1];
+          if (!box && recent && before && time - before.time < o.checkUnsure) {
+            // Seen a moment ago: moved on with the body (the detector is the slowest part)
+            const dt = time - before.time;
+            box = { ...before.box, x: before.box.x + velocity.x * dt, y: before.box.y + velocity.y * dt };
+          } else if (!box && checkedAt < time) {
             checkedAt = time;
             box = look(time, recent);
           }
@@ -345,7 +387,7 @@ export async function trackPose(
               const points = run(squareCrop(box.x * W, box.y * W, k * side, W, H, angle), box);
               if (!points || !plausible(points, box, recent)) continue;
               candidates.push({ points, source: "person" });
-              if ((fits = fitsPrediction(points))) break;
+              if ((fits = fitsPrediction(points)) || meanVis(points) >= 0.75) break;
             }
           }
         }
@@ -355,7 +397,7 @@ export async function trackPose(
         // does not get clearer with more samples
         unsure = unclear;
         if (!unclear) clearAt = time;
-        if (unclear && recent && time - clearAt < 0.5) denseUntil = time + o.denseHold;
+        if (unclear && recent && time - clearAt < 0.5) closerUntil = time + o.denseHold;
         if (!candidates.length) return;
 
         // Online pick (only to steer the next crop): closest to the predicted pose
@@ -398,17 +440,24 @@ export async function trackPose(
             velocity = { x: 0, y: 0, turn: 0 };
           }
         }
+        viaPerson = pick.source === "person";
         last = { time, points: pick.points };
         const torsoLen = poseFeatures({ time, points: pick.points, source: "track" }).scale || 0.1;
         if (Math.abs(velocity.turn) > o.denseTurn || Math.hypot(velocity.x, velocity.y) / torsoLen > o.denseSpeed) {
           denseUntil = time + o.denseHold;
         }
-        if (o.line) observeLine(time, pick.points);
+        if (o.line) timed("line", () => observeLine(time, pick.points));
       },
       {
         fps: o.fps,
         pauseWhileWorking: true,
-        nextStep: () => 1 / (currentTime < denseUntil ? o.denseFps : o.fps),
+        onResume: async () => {
+          // The graphics memory may be gone after the screen was off (the CPU delegate uses it too)
+          await subject.detector.ready();
+          landmarker.close();
+          ({ landmarker, delegate } = await createLandmarker(o, warm));
+        },
+        nextStep: () => 1 / (currentTime < denseUntil ? o.denseFps : currentTime < closerUntil ? Math.max(o.fps, o.unclearFps) : o.fps),
         onProgress: o.onProgress,
         signal: o.signal,
       },
@@ -427,7 +476,7 @@ export async function trackPose(
     fillLines(frames, lineObs.map((x) => x.time), lines);
   }
   const sampled = samples.length;
-  return { keypoints: KEYPOINTS, videoWidth: W, videoHeight: H, frames, sampled, missed, dense, subject: { ...subject.info, seen: seen.map(({ time, box: b }) => ({ time: round(time, 3), x: round(b.x), y: round(b.y), w: round(b.w), h: round(b.h) })) } };
+  return { keypoints: KEYPOINTS, videoWidth: W, videoHeight: H, frames, sampled, missed, dense, work, delegate, subject: { ...subject.info, seen: seen.map(({ time, box: b }) => ({ time: round(time, 3), x: round(b.x), y: round(b.y), w: round(b.w), h: round(b.h) })) } };
 }
 
 /** The person to follow. */

@@ -65,7 +65,7 @@ describe("chooseSubject", () => {
 describe("personAt", () => {
   const f = frames(20, () => true, () => [0.8, 0.3]);
   const feed = { width: 1080, height: 1920, seek: async (t: number) => t } as unknown as FrameFeed;
-  const detector: PersonDetector = { detect: () => f[4].boxes, close: () => undefined };
+  const detector: PersonDetector = { detect: () => f[4].boxes, ready: async () => undefined, close: () => undefined };
   it("returns everything that belongs to the person the user tapped", async () => {
     const p = await personAt(feed, detector, f, { time: 4, x: 0.8, y: 0.33 });
     expect(p!.sightings).toHaveLength(20);

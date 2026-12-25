@@ -289,6 +289,17 @@ The app stores "one video + a list of cut points" and has a cutting module witho
     blurring instead of graying the surroundings (no help),
     searching the whole frame when the followed person looks doubtful (no fewer mix-ups, about 4 of 80 samples in
     video-09). Speed: video-08 (30 s) takes 79 s on headless CPU, more for small people.
+- **Round 8 – hanging and slow on real devices (2026-12-25, owner: phone stuck at 48 % after 9 min; laptop
+    with integrated graphics 258 s for video-09):**
+  - The browser stops videos when the screen goes off or the page is in the background, and nothing started
+    ours again. Now the screen is kept on (wake lock), `playFrames` goes on when the page is back (both models
+    are reloaded: after a lost WebGL context they silently find nothing), a watchdog restarts a stalled video, and errors while sampling end the
+    analysis instead of hanging it. Checked in headless Chromium with a simulated hidden page and lost WebGL contexts, on the GPU and CPU delegate.
+  - Less work for the same quality (154 of 189 line halves, 118 of 126 persons as before): 15 instead of 30
+    samples/s where the pose is unclear, person detector at most every 0.12 s while unsure, fewer crops per
+    sample. All 9 videos together about 33 % faster, video-09 39 %. Halves claimed but wrong 3 → 6 of 117.
+  - The pose model runs on GPU or CPU, whichever is faster in a short test at the start (a weak GPU loses).
+    The status line and `pose.track.work` say how long person / pose / line took: ask for these from phones.
 - **Privacy (decide before the app uses it):** MediaPipe Tasks sends usage statistics (task type,
   timings; no images) to `https://odml.pa.googleapis.com/v1/log` and has no switch to turn that off.
 - Model files: `.task` from `./mediapipe/`, else the same model as base64 JSON

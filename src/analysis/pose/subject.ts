@@ -127,6 +127,7 @@ export async function findPeople(
   for (let i = 0; i < o.count; i++) {
     if (o.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const time = await feed.seek((feed.duration * (i + (o.offset ?? 0.25))) / o.count);
+    await detector.ready();
     frames.push({ time, boxes: detector.detect(coverTiles(feed.width, feed.height)), camera: o.camera?.(time) });
     o.onProgress?.((i + 1) / o.count);
   }
@@ -142,6 +143,7 @@ export async function personAt(
 ): Promise<Person | null> {
   const H = feed.height / feed.width;
   const time = await feed.seek(click.time);
+  await detector.ready();
   const near = (b: PersonBox) => Math.hypot(Math.max(0, Math.abs(click.x - b.x) - b.w / 2), Math.max(0, Math.abs(click.y - b.y) - b.h / 2));
   let boxes: PersonBox[] = [];
   let hit: PersonBox | undefined;

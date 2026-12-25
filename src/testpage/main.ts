@@ -543,6 +543,30 @@ const FOLLOWED = {
   none: "no person recognised – use “Choose person…”",
 };
 
+/** Keeps the phone's screen on (the browser stops videos when it goes off). Returns the function that ends it. */
+function keepScreenOn(): () => void {
+  let lock: WakeLockSentinel | null = null;
+  let over = false;
+  const request = async () => {
+    if (over || document.visibilityState === "hidden") return;
+    try {
+      const l = await navigator.wakeLock?.request("screen");
+      if (over) void l?.release();
+      else lock = l ?? null;
+    } catch {
+      /* not allowed (e.g. battery saver): the analysis goes on when the page is back */
+    }
+  };
+  // The lock is lost whenever the page goes to the background
+  document.addEventListener("visibilitychange", request);
+  void request();
+  return () => {
+    over = true;
+    document.removeEventListener("visibilitychange", request);
+    void lock?.release();
+  };
+}
+
 async function runAnalysis() {
   if (!current) return;
   if (analyzing) {
@@ -556,6 +580,9 @@ async function runAnalysis() {
   btn.textContent = "Stop analysis";
   $<HTMLButtonElement>("pickBtn").disabled = true;
   const started = performance.now();
+  const letSleep = keepScreenOn();
+  let phaseNow = "";
+  let phaseStart = 0;
   try {
     const usePose = ($("usePose") as HTMLInputElement).checked;
     entry.auto = await analyze(entry.file, {
@@ -583,8 +610,18 @@ async function runAnalysis() {
           }
         : false,
       signal: ctl.signal,
-      onProgress: (phase, f) =>
-        (statusEl.textContent = `${PHASES[phase]}… ${Math.round(f * 100)} %`),
+      onProgress: (phase, f) => {
+        if (phase !== phaseNow) {
+          phaseNow = phase;
+          phaseStart = performance.now();
+        }
+        const spent = (performance.now() - phaseStart) / 1000;
+        const left = f > 0.05 && spent > 5 ? (spent * (1 - f)) / f : 0;
+        statusEl.textContent =
+          `${PHASES[phase]}… ${Math.round(f * 100)} %` +
+          (left ? ` · about ${left > 90 ? `${Math.round(left / 60)} min` : `${Math.ceil(left / 5) * 5} s`} left in this step` : "") +
+          " · keep this page open";
+      },
     });
     const pose = entry.auto.pose;
     if (pose) {
@@ -597,11 +634,15 @@ async function runAnalysis() {
       (pose
         ? ` · pose found in ${pose.track.frames.length} of ${pose.track.sampled} pose samples ` +
           `(${Math.round((100 * pose.track.frames.length) / Math.max(1, pose.track.sampled))} %)` +
-          (pose.track.subject ? ` · ${FOLLOWED[pose.track.subject.by]}` : "")
+          (pose.track.subject ? ` · ${FOLLOWED[pose.track.subject.by]}` : "") +
+          ` · time: ${Object.entries(pose.track.work ?? {})
+            .map(([kind, w]) => `${kind} ${w.calls} × ${Math.round(w.ms / Math.max(1, w.calls))} ms`)
+            .join(", ")} (${pose.track.delegate})`
         : "");
   } catch (err) {
     statusEl.textContent = (err as Error).name === "AbortError" ? "stopped" : `error: ${err}`;
   } finally {
+    letSleep();
     analyzing = null;
     btn.textContent = "Run automatic analysis";
     $<HTMLButtonElement>("pickBtn").disabled = false;

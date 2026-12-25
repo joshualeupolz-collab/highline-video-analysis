@@ -117,16 +117,16 @@ export function chooseSubject(frames: PersonFrame[], height: number): SubjectCho
   return { people, clear };
 }
 
-/** Looks for people in `count` frames spread over the video. */
+/** Looks for people in `count` frames spread over the video; `offset` 0..1 shifts them, to look at others. */
 export async function findPeople(
   feed: FrameFeed,
   detector: PersonDetector,
-  o: { count: number; camera?: (time: number) => [number, number]; onProgress?: (f: number) => void; signal?: AbortSignal },
+  o: { count: number; offset?: number; camera?: (time: number) => [number, number]; onProgress?: (f: number) => void; signal?: AbortSignal },
 ): Promise<PersonFrame[]> {
   const frames: PersonFrame[] = [];
   for (let i = 0; i < o.count; i++) {
     if (o.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const time = await feed.seek((feed.duration * (i + 0.5)) / o.count);
+    const time = await feed.seek((feed.duration * (i + (o.offset ?? 0.25))) / o.count);
     frames.push({ time, boxes: detector.detect(coverTiles(feed.width, feed.height)), camera: o.camera?.(time) });
     o.onProgress?.((i + 1) / o.count);
   }

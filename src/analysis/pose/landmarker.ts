@@ -456,8 +456,14 @@ export async function findSubject(feed: FrameFeed, options: Partial<PoseOptions>
 }
 
 async function decideSubject(feed: FrameFeed, detector: PersonDetector, o: PoseOptions): Promise<Subject> {
-  const frames = await findPeople(feed, detector, { count: o.peopleFrames, signal: o.signal, onProgress: o.onProgress });
-  const choice = chooseSubject(frames, feed.height / feed.width);
+  const search = { count: o.peopleFrames, signal: o.signal, onProgress: o.onProgress };
+  let frames = await findPeople(feed, detector, search);
+  let choice = chooseSubject(frames, feed.height / feed.width);
+  if (!choice.clear && !o.subject) {
+    // Look at as many other frames before bothering the user
+    frames = [...frames, ...(await findPeople(feed, detector, { ...search, offset: 0.75 }))].sort((a, b) => a.time - b.time);
+    choice = chooseSubject(frames, feed.height / feed.width);
+  }
   let person: Person | null = null;
   let by: SubjectInfo["by"] = "auto";
   let click = o.subject ?? (!choice.clear && o.chooseSubject ? await o.chooseSubject(choice) : null);

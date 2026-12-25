@@ -1,22 +1,22 @@
 /**
- * Runs the built test page's analysis (motion + pose) in headless Chromium over a folder of videos
- * and writes <name>.auto.json files, for `npm run evaluate -- --from <out>`.
+ * Runs the built test page's analysis in headless Chromium over a folder of videos and writes
+ * <name>.auto.json files, for `npm run evaluate -- --from <out>`.
  *
  *   npm run build
- *   node scripts/browser-eval.mjs <videoDir> <outDir> [model=full] [names...]
+ *   node scripts/browser-eval.mjs <videoDir> <outDir> [names...]
+ *   SEEK=1 node scripts/browser-eval.mjs ...   # the fallback for browsers that cannot decode the file
  *
- * Pose runs with the CPU delegate here (headless Chromium has no real GPU).
  * Needs Playwright with a Chromium (not a project dependency). Playwright's Chromium cannot decode
- * H.264, so convert MP4s to WebM first, e.g.
+ * H.264, so convert the videos to VP9 first, e.g.
  *   ffmpeg -i videos/video-01.mp4 -c:v libvpx-vp9 -crf 30 -b:v 0 -an webm/video-01.webm
  */
 import { createServer } from "node:http";
 import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 
-const [videoDir, outDir, model = "full", ...only] = process.argv.slice(2);
+const [videoDir, outDir, ...only] = process.argv.slice(2);
 if (!videoDir || !outDir) {
-  console.error("usage: node scripts/browser-eval.mjs <videoDir> <outDir> [model] [names...]");
+  console.error("usage: node scripts/browser-eval.mjs <videoDir> <outDir> [names...]");
   process.exit(1);
 }
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
@@ -45,16 +45,13 @@ const names = readdirSync(videoDir).filter((f) => /\.(webm|mp4)$/.test(f) && (!o
 for (const name of names) {
   const started = Date.now();
   const result = await page.evaluate(
-    async ([url, model, rate, delegate]) => {
-      const blob = await (await fetch(url)).blob();
-      return await window.bdcBench.analyze(blob, { frames: rate ? { playbackRate: rate } : undefined, pose: model === "none" ? false : { model, delegate } });
-    },
-    [`/videos/${name}`, model, Number(process.env.RATE ?? 0), process.env.DELEGATE ?? "CPU"],
+    async ([url, forceSeek]) => window.bdcBench.findBounces(await (await fetch(url)).blob(), { forceSeek }),
+    [`/videos/${name}`, !!process.env.SEEK],
   );
   const out = join(outDir, name.replace(/\.[^.]+$/, ".auto.json"));
   writeFileSync(out, JSON.stringify(result));
-  const pose = result.pose ? `pose ${result.pose.track.frames.length}/${result.pose.track.sampled}` : "no pose";
-  console.log(`${name}: ${result.cutPoints.length} BDCs, ${pose}, ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  const seconds = ((Date.now() - started) / 1000).toFixed(1);
+  console.log(`${name}: ${result.cutPoints.length} bounces, ${result.info.frames} frames (${result.info.method}), ${seconds} s`);
 }
 await browser.close();
 server.close();

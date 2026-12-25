@@ -1,15 +1,7 @@
-import { analyze, analyzeFeed } from "../analysis/analyze";
-import { imageFeed } from "../analysis/frameFeed";
-import { coverTiles, createPersonDetector } from "../analysis/pose/person";
-import { loadVideo, playFrames } from "../analysis/videoFrames";
+import { findBounces, type BounceResult } from "../analysis/bounce";
 import { evaluateCutPoints } from "../analysis/evaluate";
-import { legExtension, legReference, poseFeatures } from "../analysis/pose/features";
-import { bounceProfiles } from "../analysis/pose/profile";
 import type { AnalysisResult } from "../analysis/types";
-import { poseAt } from "../analysis/pose/at";
-import type { SubjectChoice, SubjectPoint } from "../analysis/pose/subject";
-import { drawPeople, drawSkeleton, pictureArea } from "./skeleton";
-import { drawPoseChart, drawTimeline, type TimelineView } from "./timeline";
+import { drawTimeline, type TimelineView } from "./timeline";
 
 /** Hand-marked ground truth, stored as `<video>.bdc.json`. */
 interface ManualMarks {
@@ -35,13 +27,11 @@ interface Entry {
   file: File;
   url: string;
   marks: ManualMarks;
-  auto: AnalysisResult | null;
-  /** The person the user chose by tapping (else the analysis decides or asks). */
-  subject?: SubjectPoint;
+  auto: (AnalysisResult & Partial<BounceResult>) | null;
 }
 
-/** Frame duration of the current video (30 fps unless the pose samples show otherwise). */
-let FRAME = 1 / 30;
+/** Frame duration of the current video (30 fps assumed). */
+const FRAME = 1 / 30;
 /** Media time of the frame the browser actually shows (from requestVideoFrameCallback), or null. */
 let shownTime: number | null = null;
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -51,7 +41,6 @@ const overview = $<HTMLCanvasElement>("overview");
 const detail = $<HTMLCanvasElement>("detail");
 const statusEl = $("status");
 const overlay = $<HTMLCanvasElement>("overlay");
-const poseChart = $<HTMLCanvasElement>("poseChart");
 const trickInput = $<HTMLInputElement>("trick");
 const blind = $<HTMLInputElement>("blind");
 
@@ -76,6 +65,31 @@ function restore(f: File): ManualMarks | null {
   try {
     const raw = localStorage.getItem(storageKey(f));
     return raw ? (JSON.parse(raw) as ManualMarks) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Results are kept too, so a page that the phone threw away meanwhile shows them again at once. Raise when they change. */
+const RESULT_VERSION = 1;
+const resultKey = (f: File) => `bdc:auto${RESULT_VERSION}:${f.name}:${f.size}`;
+
+function persistResult(e: Entry) {
+  try {
+    const text = JSON.stringify(e.auto, (_, v) => (typeof v === "number" ? Number(v.toFixed(3)) : v));
+    // Only the latest few, storage is small
+    const old = Object.keys(localStorage).filter((k) => k.startsWith("bdc:auto"));
+    if (old.length > 10) for (const k of old) localStorage.removeItem(k);
+    localStorage.setItem(resultKey(e.file), text);
+  } catch {
+    /* storage unavailable or full */
+  }
+}
+
+function restoreResult(f: File): Entry["auto"] {
+  try {
+    const raw = localStorage.getItem(resultKey(f));
+    return raw ? (JSON.parse(raw) as Entry["auto"]) : null;
   } catch {
     return null;
   }
@@ -133,7 +147,7 @@ async function openFiles(files: FileList | File[]) {
       file: f,
       url: URL.createObjectURL(f),
       marks: normaliseMarks(restore(f) ?? {}, f.name),
-      auto: null,
+      auto: restoreResult(f),
     };
     const pending = pendingJson.get(baseName(f.name));
     if (pending) {
@@ -170,7 +184,6 @@ function renderList() {
 
 function select(e: Entry) {
   analyzing?.abort();
-  picking?.done(null);
   shownTime = null;
   $("textBox").hidden = true;
   current = e;
@@ -178,6 +191,8 @@ function select(e: Entry) {
   video.playbackRate = Number(($("rate") as HTMLSelectElement).value);
   renderList();
   refresh();
+  if (e.auto) statusEl.textContent = `${e.auto.cutPoints.length} bounces (result from before)`;
+  else if (!analyzing) void runAnalysis();
 }
 
 // ---------- marks ----------
@@ -276,47 +291,46 @@ function refresh() {
   };
   drawTimeline(overview, a, data);
   drawTimeline(detail, b, data);
-  renderPose(a);
+  drawBody();
   renderTrick();
   renderStats();
 }
 
-let legRefCache: { track: unknown; ref: number } | null = null;
-
-function renderPose(view: TimelineView) {
-  const pose = current?.auto?.pose;
-  poseChart.hidden = !pose;
-  $("poseLegend").hidden = !pose;
-  // The skeleton belongs to the frame on screen, not to the (possibly newer) seek target
-  const frame = pose ? poseAt(pose.track, shownTime ?? time(), FRAME) : null;
-  drawSkeleton(overlay, video, frame, {
-    skeleton: !picking && ($("skeleton") as HTMLInputElement).checked,
-    line: !picking && ($("showLine") as HTMLInputElement).checked,
-  });
-  if (picking) drawPeople(overlay, video, picking.boxesAt(shownTime ?? time()), null);
-  else if (current?.subject && Math.abs(current.subject.time - (shownTime ?? time())) < FRAME) drawPeople(overlay, video, [], current.subject);
-  const info = $("poseInfo");
-  if (!pose) {
-    info.textContent = "";
-    return;
+/** A ring around the spot whose movement is measured. Not always the athlete: see CLAUDE.md, round 9. */
+function drawBody() {
+  const r = video.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(r.width * dpr);
+  const h = Math.round(r.height * dpr);
+  if (overlay.width !== w || overlay.height !== h) {
+    overlay.width = w;
+    overlay.height = h;
+    overlay.style.width = `${r.width}px`;
+    overlay.style.height = `${r.height}px`;
   }
-  drawPoseChart(poseChart, view, pose.signals, {
-    manual: current!.marks.bdc,
-    auto: showAuto() ? current!.auto!.cutPoints.map((c) => c.time) : [],
-    playhead: time(),
-  });
-  if (!frame) {
-    info.textContent = "no pose here";
-    return;
-  }
-  const f = poseFeatures(frame);
-  legRefCache ??= { track: pose.track, ref: legReference(pose.track.frames.map(poseFeatures)) };
-  if (legRefCache.track !== pose.track) legRefCache = { track: pose.track, ref: legReference(pose.track.frames.map(poseFeatures)) };
-  const legs = legExtension(f, legRefCache.ref);
-  const deg = (v: number) => (Number.isFinite(v) ? `${Math.round(v)}°` : "–");
-  info.textContent =
-    `hip–feet ${Number.isFinite(legs) ? Math.round(legs) + " %" : "–"} · knee L ${deg(f.kneeLeft)} R ${deg(f.kneeRight)}` +
-    ` · hip ${deg(f.hip)} · tilt ${deg(f.tilt)} · pose at ${frame.time.toFixed(2)} s`;
+  overlay.style.left = `${video.offsetLeft}px`;
+  overlay.style.top = `${video.offsetTop}px`;
+  const ctx = overlay.getContext("2d")!;
+  ctx.clearRect(0, 0, w, h);
+  const body = current?.auto?.body;
+  if (!body || !showAuto() || !$<HTMLInputElement>("showBody").checked || !video.videoWidth) return;
+  const t = shownTime ?? time();
+  let i = body.times.findIndex((x) => x > t);
+  if (i < 0) i = body.times.length - 1;
+  const a = Math.max(0, i - 1);
+  const same = body.shot[a] === body.shot[i];
+  const f = same && body.times[i] > body.times[a] ? Math.max(0, Math.min(1, (t - body.times[a]) / (body.times[i] - body.times[a]))) : 0;
+  // The picture inside the element (it may have black bars in full screen)
+  const k = Math.min(w / video.videoWidth, h / video.videoHeight);
+  const unit = (k * video.videoWidth) / body.width;
+  const x = (w - k * video.videoWidth) / 2 + (body.px[a] + f * (body.px[i] - body.px[a])) * unit;
+  const y = (h - k * video.videoHeight) / 2 + (body.py[a] + f * (body.py[i] - body.py[a])) * unit;
+  const radius = Math.max(10 * dpr, 2.2 * body.extent * unit);
+  ctx.strokeStyle = "#fb923c";
+  ctx.lineWidth = 2.5 * dpr;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, 2 * Math.PI);
+  ctx.stroke();
 }
 
 /** The bounce around time t: from the last BDC at or before t to the next one. */
@@ -387,38 +401,7 @@ function renderStats() {
       <tr><th>Extra</th><td class="mono">${ev.extra.map((x) => x.toFixed(2)).join(", ") || "–"}</td></tr>
     </table>`);
   }
-  const pose = auto?.pose;
-  if (pose) {
-    const marks = current.marks.bdc.length >= 2 ? current.marks.bdc : auto.cutPoints.map((c) => c.time);
-    const rows = bounceProfiles(pose.track, marks);
-    const deg = (v: number) => (Number.isFinite(v) ? `${Math.round(v)}°` : "–");
-    const pct = (v: number) => (Number.isFinite(v) ? `${Math.round(v)} %` : "–");
-    const name = (start: number) => current!.marks.tricks.find((t) => Math.abs(t.start - start) < 0.15)?.name ?? "";
-    parts.push(`<h3>Body per bounce</h3>
-      <p class="hint">Between ${current.marks.bdc.length >= 2 ? "your" : "the automatic"} BDC marks. Hip–feet: distance
-        hip to feet in % of the distance with straight legs (100 % = straight, smaller = knees bent). Rotation: 360° =
-        one full turn of the upper body in the picture. Pose found: share of this bounce's pose samples with a body.
-        Click a row to jump there.</p>
-      <div class="scroll"><table class="bounces">
-      <tr><th>from</th><th>trick</th><th>hip–feet at BDC</th><th>smallest hip–feet</th><th>min hip angle</th>
-        <th>max tilt</th><th>rotation</th><th>upside down</th><th>arms up</th><th>pose found</th></tr>
-      ${rows
-        .map(
-          (r) => `<tr data-seek="${r.start}"><td class="mono">${r.start.toFixed(2)} s</td><td>${escapeHtml(name(r.start))}</td>
-        <td>${pct(r.legsAtStart)}</td><td>${pct(r.legsMin)}${Number.isFinite(r.legsMinAt) ? ` <span class="hint">at +${r.legsMinAt.toFixed(1)} s</span>` : ""}</td>
-        <td>${deg(r.hipMin)}</td><td>${deg(r.tiltMax)}</td>
-        <td>${deg(r.rotation)}</td><td>${r.invertedTime.toFixed(1)} s</td>
-        <td>${Number.isFinite(r.armsUp) ? Math.round(r.armsUp * 100) + " %" : "–"}</td>
-        <td>${Math.round(r.coverage * 100)} %</td></tr>`,
-        )
-        .join("")}
-      </table></div>`);
-  }
   el.innerHTML = parts.join("");
-}
-
-function escapeHtml(s: string) {
-  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 // ---------- timeline interaction ----------
@@ -466,82 +449,7 @@ function attachTimeline(canvas: HTMLCanvasElement, which: 0 | 1) {
   canvas.addEventListener("pointercancel", end);
 }
 
-// ---------- choosing the person ----------
-
-/** While the user is asked to tap the person to follow. */
-let picking: { done: (p: SubjectPoint | null) => void; boxesAt: (t: number) => { x: number; y: number; w: number; h: number }[]; moments: number[] } | null = null;
-
-/** Lets the user tap a person in the picture (at any moment of the video). Null = not chosen. */
-function pickPerson(text: string, skip: string, choice?: SubjectChoice, signal?: AbortSignal): Promise<SubjectPoint | null> {
-  picking?.done(null);
-  const sightings = choice?.people.flatMap((p) => p.sightings) ?? [];
-  // Moments with the most people first, so that the right one is likely to be there
-  const count = new Map<number, number>();
-  for (const s of sightings) count.set(s.time, (count.get(s.time) ?? 0) + 1);
-  const moments = [...count].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([t]) => t);
-  return new Promise((resolve, reject) => {
-    const close = () => {
-      picking = null;
-      $("pickBar").hidden = true;
-      $("stage").classList.remove("picking");
-      signal?.removeEventListener("abort", aborted);
-      refresh();
-    };
-    const aborted = () => {
-      close();
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    if (signal?.aborted) return aborted();
-    signal?.addEventListener("abort", aborted);
-    picking = {
-      moments,
-      boxesAt: (t) => sightings.filter((s) => Math.abs(s.time - t) < 0.6 * FRAME).map((s) => s.box),
-      done: (p) => {
-        close();
-        resolve(p);
-      },
-    };
-    $("pickText").textContent = text;
-    $("pickSkip").textContent = skip;
-    $("pickOther").hidden = moments.length < 2;
-    $("pickBar").hidden = false;
-    $("stage").classList.add("picking");
-    $("stage").scrollIntoView({ block: "start", behavior: "smooth" });
-    video.pause();
-    if (moments.length) seek(moments[0]);
-    else refresh();
-  });
-}
-
-$("screen").addEventListener("click", (ev) => {
-  if (!picking || !video.videoWidth) return;
-  const r = video.getBoundingClientRect();
-  const { k, ox, oy } = pictureArea(video);
-  const x = (ev.clientX - r.left - ox) / (k * video.videoWidth);
-  const y = (ev.clientY - r.top - oy) / (k * video.videoWidth);
-  if (x < 0 || x > 1 || y < 0 || y > video.videoHeight / video.videoWidth) return;
-  video.pause();
-  picking.done({ time: shownTime ?? time(), x, y });
-});
-
-async function choosePerson() {
-  if (!current || analyzing) return;
-  const entry = current;
-  const point = await pickPerson("Go to a moment where the person is easy to see, then tap them.", "Cancel");
-  if (!point) return;
-  entry.subject = point;
-  await runAnalysis();
-}
-
 // ---------- analysis ----------
-
-const PHASES = { people: "looking for people", motion: "motion", pose: "body and line" };
-const FOLLOWED = {
-  user: "following the person you chose",
-  auto: "following the main person",
-  guess: "not sure who is meant – use “Choose person…” if this is the wrong one",
-  none: "no person recognised – use “Choose person…”",
-};
 
 /** Keeps the phone's screen on (the browser stops videos when it goes off). Returns the function that ends it. */
 function keepScreenOn(): () => void {
@@ -578,82 +486,34 @@ async function runAnalysis() {
   analyzing = ctl;
   const btn = document.querySelector<HTMLButtonElement>('[data-act="analyze"]')!;
   btn.textContent = "Stop analysis";
-  $<HTMLButtonElement>("pickBtn").disabled = true;
   const started = performance.now();
   const letSleep = keepScreenOn();
-  let phaseNow = "";
-  let phaseStart = 0;
   try {
-    const usePose = ($("usePose") as HTMLInputElement).checked;
-    entry.auto = await analyze(entry.file, {
-      frames: { playbackRate: Number(($("analysisRate") as HTMLSelectElement).value) },
-      pose: usePose
-        ? {
-            model: ($("poseModel") as HTMLSelectElement).value as "lite" | "full",
-            fps: Number(($("poseFps") as HTMLSelectElement).value),
-            subject: entry.subject,
-            chooseSubject: async (choice) => {
-              statusEl.textContent = "waiting for you: who should be followed?";
-              const point = await pickPerson(
-                choice.missed
-                  ? "Nobody recognised there. Try a moment where the person is easier to see, and tap them."
-                  : "Who should be followed? Tap the person in the picture.",
-                "Let the computer guess",
-                choice,
-                ctl.signal,
-              );
-              entry.subject = point ?? undefined;
-              return point;
-            },
-            // ?cpu forces the CPU delegate (headless test browsers have no real GPU)
-            delegate: new URLSearchParams(location.search).has("cpu") ? "CPU" : "GPU",
-          }
-        : false,
+    entry.auto = await findBounces(entry.file, {
       signal: ctl.signal,
-      onProgress: (phase, f) => {
-        if (phase !== phaseNow) {
-          phaseNow = phase;
-          phaseStart = performance.now();
-        }
-        const spent = (performance.now() - phaseStart) / 1000;
-        const left = f > 0.05 && spent > 5 ? (spent * (1 - f)) / f : 0;
-        statusEl.textContent =
-          `${PHASES[phase]}… ${Math.round(f * 100)} %` +
-          (left ? ` · about ${left > 90 ? `${Math.round(left / 60)} min` : `${Math.ceil(left / 5) * 5} s`} left in this step` : "") +
-          " · keep this page open";
-      },
+      onProgress: (f) => (statusEl.textContent = `looking for the bounces… ${Math.round(f * 100)} %`),
     });
-    const pose = entry.auto.pose;
-    if (pose) {
-      const steps = pose.track.frames.slice(1).map((f, i) => f.time - pose.track.frames[i].time).filter((d) => d > 0.005);
-      const min = Math.min(...steps);
-      if (min > 0.01 && min < 0.06) FRAME = min;
-    }
+    persistResult(entry);
+    const info = entry.auto.info!;
     statusEl.textContent =
-      `done in ${((performance.now() - started) / 1000).toFixed(1)} s` +
-      (pose
-        ? ` · pose found in ${pose.track.frames.length} of ${pose.track.sampled} pose samples ` +
-          `(${Math.round((100 * pose.track.frames.length) / Math.max(1, pose.track.sampled))} %)` +
-          (pose.track.subject ? ` · ${FOLLOWED[pose.track.subject.by]}` : "") +
-          ` · time: ${Object.entries(pose.track.work ?? {})
-            .map(([kind, w]) => `${kind} ${w.calls} × ${Math.round(w.ms / Math.max(1, w.calls))} ms`)
-            .join(", ")} (${pose.track.delegate})`
-        : "");
+      `done in ${((performance.now() - started) / 1000).toFixed(1)} s · ${entry.auto.cutPoints.length} bounces · ` +
+      `${info.frames} frames ${info.method === "decode" ? "read" : "stepped through"}`;
   } catch (err) {
     statusEl.textContent = (err as Error).name === "AbortError" ? "stopped" : `error: ${err}`;
   } finally {
     letSleep();
     analyzing = null;
     btn.textContent = "Run automatic analysis";
-    $<HTMLButtonElement>("pickBtn").disabled = false;
     renderList();
     if (current === entry) refresh();
+    // Another video was opened meanwhile: go on with that one
+    else if (current && !current.auto) void runAnalysis();
   }
 }
 
 // ---------- full screen ----------
 
-/** Full screen for the whole stage (video + skeleton + buttons); CSS fallback where the API is missing (iPhone). */
+/** Full screen for the whole stage (video + buttons); CSS fallback where the API is missing (iPhone). */
 function toggleFullscreen() {
   const stage = $("stage") as HTMLElement & { webkitRequestFullscreen?: () => void };
   const doc = document as Document & { webkitFullscreenElement?: Element; webkitExitFullscreen?: () => void };
@@ -717,19 +577,7 @@ const actions: Record<string, () => void> = {
   prev: () => jump(-1),
   next: () => jump(1),
   analyze: runAnalysis,
-  pick: () => void choosePerson(),
-  "pick-skip": () => picking?.done(null),
-  "pick-other": () => {
-    if (!picking) return;
-    picking.moments.push(picking.moments.shift()!);
-    seek(picking.moments[0]);
-  },
   fullscreen: toggleFullscreen,
-  "toggle-video": () => {
-    const box = $<HTMLInputElement>("showVideo");
-    box.checked = !box.checked;
-    box.dispatchEvent(new Event("change"));
-  },
   save: () => {
     if (!current) return;
     const m = { ...current.marks, duration: video.duration, savedAt: new Date().toISOString() };
@@ -737,7 +585,7 @@ const actions: Record<string, () => void> = {
   },
   "save-auto": () => {
     if (!current?.auto) return alert("Run the analysis first.");
-    void download(`${baseName(current.file.name)}.auto.json`, current.auto);
+    void download(`${baseName(current.file.name)}.auto.json`, { ...current.auto, body: undefined });
   },
   adopt: () => {
     if (!current?.auto) return alert("Run the analysis first.");
@@ -772,8 +620,6 @@ const actions: Record<string, () => void> = {
 };
 
 document.addEventListener("click", (ev) => {
-  const row = (ev.target as HTMLElement).closest<HTMLElement>("[data-seek]");
-  if (row) seek(Number(row.dataset.seek) + 0.05);
   const act = (ev.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
   if (act) actions[act]?.();
 });
@@ -796,8 +642,6 @@ document.addEventListener("keydown", (ev) => {
     p: "prev",
     P: "prev",
     f: "fullscreen",
-    v: "toggle-video",
-    V: "toggle-video",
     F: "fullscreen",
     Escape: "exit-fullscreen",
   };
@@ -844,12 +688,7 @@ trickInput.addEventListener("change", () => setTrick(trickInput.value));
 ($("scrub") as HTMLInputElement).addEventListener("input", (ev) => seek(Number((ev.target as HTMLInputElement).value)));
 video.addEventListener("play", refresh);
 video.addEventListener("pause", refresh);
-($("skeleton") as HTMLInputElement).addEventListener("change", refresh);
-($("showLine") as HTMLInputElement).addEventListener("change", refresh);
-// "Only the stick figure": hide the picture but keep the element (its frames still drive the overlay)
-$<HTMLInputElement>("showVideo").addEventListener("change", (ev) => {
-  video.style.opacity = (ev.target as HTMLInputElement).checked ? "1" : "0";
-});
+$("showBody").addEventListener("change", refresh);
 attachTimeline(overview, 0);
 attachTimeline(detail, 1);
 new ResizeObserver(refresh).observe(overview);
@@ -857,13 +696,7 @@ new ResizeObserver(refresh).observe(video);
 
 // Hook for automated tests (scripts/browser-eval.mjs).
 (window as unknown as { bdcBench: unknown }).bdcBench = {
-  analyze,
-  analyzeFeed,
-  imageFeed,
-  createPersonDetector,
-  coverTiles,
-  playFrames,
-  loadVideo,
+  findBounces,
   state: () => ({ shownTime, currentTime: video.currentTime, frame: FRAME }),
 };
 

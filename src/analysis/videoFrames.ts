@@ -2,6 +2,7 @@
  * Browser frame source: plays a video muted and fast, grabbing downscaled gray frames with
  * requestVideoFrameCallback. Falls back to seeking frame by frame where that API is missing.
  */
+import type { FrameFeed } from "./frameFeed";
 import type { GrayFrame } from "./types";
 
 export interface FrameSourceOptions {
@@ -50,14 +51,14 @@ export async function loadVideo(src: Blob | string): Promise<HTMLVideoElement> {
   return video;
 }
 
-function makeGrabber(video: HTMLVideoElement, width: number) {
-  const height = Math.max(2, Math.round((video.videoHeight * width) / video.videoWidth / 2) * 2);
+function makeGrabber(feed: FrameFeed, width: number) {
+  const height = Math.max(2, Math.round((feed.height * width) / feed.width / 2) * 2);
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
   return (time: number): GrayFrame => {
-    ctx.drawImage(video, 0, 0, width, height);
+    ctx.drawImage(feed.image, 0, 0, width, height);
     const rgba = ctx.getImageData(0, 0, width, height).data;
     const data = new Float32Array(width * height);
     for (let i = 0, j = 0; i < data.length; i++, j += 4) {
@@ -72,13 +73,13 @@ function makeGrabber(video: HTMLVideoElement, width: number) {
  * Resolves with the video duration.
  */
 export async function sampleFrames(
-  video: HTMLVideoElement,
+  feed: FrameFeed,
   onFrame: (frame: GrayFrame) => void,
   options: Partial<FrameSourceOptions> = {},
 ): Promise<number> {
   const o = { ...defaultFrameSourceOptions, ...options };
-  const grab = makeGrabber(video, o.width);
-  return playFrames(video, (t) => onFrame(grab(t)), o);
+  const grab = makeGrabber(feed, o.width);
+  return feed.play((t) => onFrame(grab(t)), o);
 }
 
 export interface PlayOptions {

@@ -1,10 +1,14 @@
-import { analyze } from "../analysis/analyze";
+import { analyze, analyzeFeed } from "../analysis/analyze";
+import { imageFeed } from "../analysis/frameFeed";
+import { coverTiles, createPersonDetector } from "../analysis/pose/person";
 import { loadVideo, playFrames } from "../analysis/videoFrames";
 import { evaluateCutPoints } from "../analysis/evaluate";
 import { legExtension, legReference, poseFeatures } from "../analysis/pose/features";
 import { bounceProfiles } from "../analysis/pose/profile";
 import type { AnalysisResult } from "../analysis/types";
-import { drawSkeleton, poseAt } from "./skeleton";
+import { poseAt } from "../analysis/pose/at";
+import type { SubjectChoice, SubjectPoint } from "../analysis/pose/subject";
+import { drawPeople, drawSkeleton, pictureArea } from "./skeleton";
 import { drawPoseChart, drawTimeline, type TimelineView } from "./timeline";
 
 /** Hand-marked ground truth, stored as `<video>.bdc.json`. */
@@ -32,6 +36,8 @@ interface Entry {
   url: string;
   marks: ManualMarks;
   auto: AnalysisResult | null;
+  /** The person the user chose by tapping (else the analysis decides or asks). */
+  subject?: SubjectPoint;
 }
 
 /** Frame duration of the current video (30 fps unless the pose samples show otherwise). */
@@ -164,6 +170,7 @@ function renderList() {
 
 function select(e: Entry) {
   analyzing?.abort();
+  picking?.done(null);
   shownTime = null;
   $("textBox").hidden = true;
   current = e;
@@ -283,9 +290,11 @@ function renderPose(view: TimelineView) {
   // The skeleton belongs to the frame on screen, not to the (possibly newer) seek target
   const frame = pose ? poseAt(pose.track, shownTime ?? time(), FRAME) : null;
   drawSkeleton(overlay, video, frame, {
-    skeleton: ($("skeleton") as HTMLInputElement).checked,
-    line: ($("showLine") as HTMLInputElement).checked,
+    skeleton: !picking && ($("skeleton") as HTMLInputElement).checked,
+    line: !picking && ($("showLine") as HTMLInputElement).checked,
   });
+  if (picking) drawPeople(overlay, video, picking.boxesAt(shownTime ?? time()), null);
+  else if (current?.subject && Math.abs(current.subject.time - (shownTime ?? time())) < FRAME) drawPeople(overlay, video, [], current.subject);
   const info = $("poseInfo");
   if (!pose) {
     info.textContent = "";
@@ -457,7 +466,82 @@ function attachTimeline(canvas: HTMLCanvasElement, which: 0 | 1) {
   canvas.addEventListener("pointercancel", end);
 }
 
+// ---------- choosing the person ----------
+
+/** While the user is asked to tap the person to follow. */
+let picking: { done: (p: SubjectPoint | null) => void; boxesAt: (t: number) => { x: number; y: number; w: number; h: number }[]; moments: number[] } | null = null;
+
+/** Lets the user tap a person in the picture (at any moment of the video). Null = not chosen. */
+function pickPerson(text: string, skip: string, choice?: SubjectChoice, signal?: AbortSignal): Promise<SubjectPoint | null> {
+  picking?.done(null);
+  const sightings = choice?.people.flatMap((p) => p.sightings) ?? [];
+  // Moments with the most people first, so that the right one is likely to be there
+  const count = new Map<number, number>();
+  for (const s of sightings) count.set(s.time, (count.get(s.time) ?? 0) + 1);
+  const moments = [...count].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([t]) => t);
+  return new Promise((resolve, reject) => {
+    const close = () => {
+      picking = null;
+      $("pickBar").hidden = true;
+      $("stage").classList.remove("picking");
+      signal?.removeEventListener("abort", aborted);
+      refresh();
+    };
+    const aborted = () => {
+      close();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    if (signal?.aborted) return aborted();
+    signal?.addEventListener("abort", aborted);
+    picking = {
+      moments,
+      boxesAt: (t) => sightings.filter((s) => Math.abs(s.time - t) < 0.6 * FRAME).map((s) => s.box),
+      done: (p) => {
+        close();
+        resolve(p);
+      },
+    };
+    $("pickText").textContent = text;
+    $("pickSkip").textContent = skip;
+    $("pickOther").hidden = moments.length < 2;
+    $("pickBar").hidden = false;
+    $("stage").classList.add("picking");
+    $("stage").scrollIntoView({ block: "start", behavior: "smooth" });
+    video.pause();
+    if (moments.length) seek(moments[0]);
+    else refresh();
+  });
+}
+
+$("screen").addEventListener("click", (ev) => {
+  if (!picking || !video.videoWidth) return;
+  const r = video.getBoundingClientRect();
+  const { k, ox, oy } = pictureArea(video);
+  const x = (ev.clientX - r.left - ox) / (k * video.videoWidth);
+  const y = (ev.clientY - r.top - oy) / (k * video.videoWidth);
+  if (x < 0 || x > 1 || y < 0 || y > video.videoHeight / video.videoWidth) return;
+  video.pause();
+  picking.done({ time: shownTime ?? time(), x, y });
+});
+
+async function choosePerson() {
+  if (!current || analyzing) return;
+  const entry = current;
+  const point = await pickPerson("Go to a moment where the person is easy to see, then tap them.", "Cancel");
+  if (!point) return;
+  entry.subject = point;
+  await runAnalysis();
+}
+
 // ---------- analysis ----------
+
+const PHASES = { people: "looking for people", motion: "motion", pose: "body and line" };
+const FOLLOWED = {
+  user: "following the person you chose",
+  auto: "following the main person",
+  guess: "not sure who is meant – use “Choose person…” if this is the wrong one",
+  none: "no person recognised – use “Choose person…”",
+};
 
 async function runAnalysis() {
   if (!current) return;
@@ -470,6 +554,7 @@ async function runAnalysis() {
   analyzing = ctl;
   const btn = document.querySelector<HTMLButtonElement>('[data-act="analyze"]')!;
   btn.textContent = "Stop analysis";
+  $<HTMLButtonElement>("pickBtn").disabled = true;
   const started = performance.now();
   try {
     const usePose = ($("usePose") as HTMLInputElement).checked;
@@ -479,13 +564,27 @@ async function runAnalysis() {
         ? {
             model: ($("poseModel") as HTMLSelectElement).value as "lite" | "full",
             fps: Number(($("poseFps") as HTMLSelectElement).value),
+            subject: entry.subject,
+            chooseSubject: async (choice) => {
+              statusEl.textContent = "waiting for you: who should be followed?";
+              const point = await pickPerson(
+                choice.missed
+                  ? "Nobody recognised there. Try a moment where the person is easier to see, and tap them."
+                  : "Who should be followed? Tap the person in the picture.",
+                "Let the computer guess",
+                choice,
+                ctl.signal,
+              );
+              entry.subject = point ?? undefined;
+              return point;
+            },
             // ?cpu forces the CPU delegate (headless test browsers have no real GPU)
             delegate: new URLSearchParams(location.search).has("cpu") ? "CPU" : "GPU",
           }
         : false,
       signal: ctl.signal,
       onProgress: (phase, f) =>
-        (statusEl.textContent = `${phase === "motion" ? "motion" : "body pose"}… ${Math.round(f * 100)} %`),
+        (statusEl.textContent = `${PHASES[phase]}… ${Math.round(f * 100)} %`),
     });
     const pose = entry.auto.pose;
     if (pose) {
@@ -497,13 +596,15 @@ async function runAnalysis() {
       `done in ${((performance.now() - started) / 1000).toFixed(1)} s` +
       (pose
         ? ` · pose found in ${pose.track.frames.length} of ${pose.track.sampled} pose samples ` +
-          `(${Math.round((100 * pose.track.frames.length) / Math.max(1, pose.track.sampled))} %)`
+          `(${Math.round((100 * pose.track.frames.length) / Math.max(1, pose.track.sampled))} %)` +
+          (pose.track.subject ? ` · ${FOLLOWED[pose.track.subject.by]}` : "")
         : "");
   } catch (err) {
     statusEl.textContent = (err as Error).name === "AbortError" ? "stopped" : `error: ${err}`;
   } finally {
     analyzing = null;
     btn.textContent = "Run automatic analysis";
+    $<HTMLButtonElement>("pickBtn").disabled = false;
     renderList();
     if (current === entry) refresh();
   }
@@ -575,6 +676,13 @@ const actions: Record<string, () => void> = {
   prev: () => jump(-1),
   next: () => jump(1),
   analyze: runAnalysis,
+  pick: () => void choosePerson(),
+  "pick-skip": () => picking?.done(null),
+  "pick-other": () => {
+    if (!picking) return;
+    picking.moments.push(picking.moments.shift()!);
+    seek(picking.moments[0]);
+  },
   fullscreen: toggleFullscreen,
   "toggle-video": () => {
     const box = $<HTMLInputElement>("showVideo");
@@ -709,6 +817,10 @@ new ResizeObserver(refresh).observe(video);
 // Hook for automated tests (scripts/browser-eval.mjs).
 (window as unknown as { bdcBench: unknown }).bdcBench = {
   analyze,
+  analyzeFeed,
+  imageFeed,
+  createPersonDetector,
+  coverTiles,
   playFrames,
   loadVideo,
   state: () => ({ shownTime, currentTime: video.currentTime, frame: FRAME }),

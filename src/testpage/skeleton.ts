@@ -1,6 +1,5 @@
 import { MIN_VISIBILITY } from "../analysis/pose/features";
-import { interpolatePose } from "../analysis/pose/track";
-import { KEYPOINTS, type PoseFrame, type PoseTrack } from "../analysis/pose/types";
+import { KEYPOINTS, type PoseFrame } from "../analysis/pose/types";
 
 const i = Object.fromEntries(KEYPOINTS.map((k, n) => [k, n])) as Record<(typeof KEYPOINTS)[number], number>;
 
@@ -25,30 +24,6 @@ const BONES: [number, number, 0 | 1 | 2][] = [
   [i.rightHeel, i.rightToe, 2],
   [i.rightAnkle, i.rightToe, 2],
 ];
-
-/**
- * The pose for the video frame at time `t`: the sample of exactly that frame if there is one,
- * else interpolated between the samples before and after (each at most `maxGap` seconds away).
- */
-export function poseAt(track: PoseTrack, t: number, frameDuration = 1 / 30, maxGap = 0.25): PoseFrame | null {
-  const frames = track.frames;
-  let lo = 0;
-  let hi = frames.length - 1;
-  if (hi < 0) return null;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (frames[mid].time < t) lo = mid + 1;
-    else hi = mid;
-  }
-  const after = frames[lo];
-  const before = lo > 0 ? frames[lo - 1] : null;
-  for (const f of [after, before]) if (f && Math.abs(f.time - t) < frameDuration / 2) return f;
-  if (before && after && after.time > t && t - before.time <= maxGap && after.time - t <= maxGap) {
-    const f = (t - before.time) / (after.time - before.time);
-    return { time: t, points: interpolatePose(before.points, after.points, f), source: "interpolated" };
-  }
-  return null;
-}
 
 /** Draws `pose` over the displayed video picture (object-fit: contain). */
 export function drawSkeleton(
@@ -130,5 +105,32 @@ export function drawSkeleton(
     ctx.beginPath();
     ctx.arc(head[0], head[1], 4, 0, Math.PI * 2);
     ctx.fill();
+  }
+}
+
+/** Where the video picture lies inside its element (object-fit: contain): scale and offset in CSS pixels. */
+export function pictureArea(video: HTMLVideoElement) {
+  const k = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+  return { k, ox: (video.clientWidth - video.videoWidth * k) / 2, oy: (video.clientHeight - video.videoHeight * k) / 2 };
+}
+
+/** Frames around the people the user can choose from, and a cross where they tapped (frame-width units). */
+export function drawPeople(
+  canvas: HTMLCanvasElement,
+  video: HTMLVideoElement,
+  boxes: { x: number; y: number; w: number; h: number }[],
+  tap: { x: number; y: number } | null,
+) {
+  if (!video.videoWidth) return;
+  const ctx = canvas.getContext("2d")!;
+  const { k, ox, oy } = pictureArea(video);
+  const S = k * video.videoWidth;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "#facc15";
+  for (const b of boxes) ctx.strokeRect(ox + (b.x - b.w / 2) * S, oy + (b.y - b.h / 2) * S, b.w * S, b.h * S);
+  if (tap) {
+    ctx.beginPath();
+    ctx.arc(ox + tap.x * S, oy + tap.y * S, 14, 0, 2 * Math.PI);
+    ctx.stroke();
   }
 }

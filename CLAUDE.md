@@ -253,10 +253,46 @@ The app stores "one video + a list of cut points" and has a cutting module witho
   the athlete hangs on the rope. Tried first and dropped: fixed anchor *points* in camera-
   stabilised coordinates – fine for the far half, but the camera path drifts too much (video-01)
   for the near half. Not solved: frames in the air (no contact) still get a line at the feet.
+- **Round 7 – one focus person, line rebuilt again, hand-marked frames (2026-12-24, owner: the tool must
+  know whom it follows; ask by click if unclear; line with a V from feet / hands; new `video-09`):**
+  - **Ground truth:** `videos/line-truth.json`, 126 single frames of all 9 videos (contact, both line halves,
+    head, hip). `scripts/frames-eval.mjs` runs the page's analysis on exactly decoded JPEG frames
+    (`FrameFeed`), so results are repeatable; `npm run evaluate:line -- <dir>` scores exactly what the page draws.
+  - **Results old → new:** right person 89 → 118 of 126 frames, body 76 → 108 of 119, line
+    halves on the line 71 → 154 of 189, halves claimed as seen but wrong 34 of 95 → 3 of 116. The settings were
+    tuned on these frames; 72 random other frames checked by eye look about as good. No separate test
+    videos were kept back, so expect somewhat less on new videos. Without video-04: person 116 of 118.
+  - **Who is followed** (`person.ts`, `subject.ts`): EfficientDet-Lite0 (MediaPipe object detector, 7 MB) finds
+    people in 24 frames, they are grouped by colours (6 × 4 × 4 colour classes, upper / lower body) and rated by presence, size,
+    position and vertical movement. Clear → followed automatically; else 24 more frames, then
+    `pose.chooseSubject` asks (test page: tap the person; "Choose person…" does it at any time, `pose.subject`).
+    This happens before everything else. Random frame choices on 01/05/06/09: never the wrong person, asked
+    needlessly in ~2 % (before the second 24 frames were added). video-04 (tiny) asks. The detector re-checks the person every
+    0.4 s and whenever the pose is unsure.
+  - **Small people:** the pose model fails on small people in front of trees. Painting everything outside the
+    detected person's box gray (plus more contrast) fixed that: of 101 missed poses in video-09 100 were
+    then found, video-06 31 of 31. No `ctx.filter` (missing in Safari), contrast by "overlay" blending.
+  - **Upside-down skeletons on upright people** came from the 180° crop; it is now tried last, upside-down poses are
+    re-checked upright every 0.14 s, and the offline tracker has a small preference for upright.
+  - **Line** (`lineRays.ts` → `lineObserver.ts` → `line.ts`): per direction a matched band filter in
+    brightness and two colour planes, with sideways shift (the contact from the pose is a bit off), body
+    masked, and what was already there in an earlier camera-aligned frame subtracted. Then: main directions
+    over the video, contact feet / hands / hips by Viterbi, direction per half by Viterbi, and a second pass
+    near the direction *calculated from the athlete's height* (the lower, the steeper the V). Hidden halves
+    use that calculated direction (`seen` = false, drawn faint). The apex is where both halves meet.
+    Tracker settings are on a plateau (most changes ±3 of 189 halves).
+  - The line is interpolated between samples like the body (before it vanished or lagged by one frame).
+  - **Still wrong:** sitting, lying or tucked on the line (contact neither feet nor hands); video-04
+    (line hardly visible); people covering each other in video-09 (~45–53 s); nothing marks "in the air", the line then stays
+    at the feet, mostly faint. BDC results practically unchanged (35 → 36 of 44 with exact frames).
+  - Tried and dropped: MediaPipe VIDEO mode as follower (worse), the "heavy" pose model (hardly better),
+    blurring instead of graying the surroundings (no help),
+    searching the whole frame when the followed person looks doubtful (no fewer mix-ups, about 4 of 80 samples in
+    video-09). Speed: video-08 (30 s) takes 79 s on headless CPU, more for small people.
 - **Privacy (decide before the app uses it):** MediaPipe Tasks sends usage statistics (task type,
   timings; no images) to `https://odml.pa.googleapis.com/v1/log` and has no switch to turn that off.
 - Model files: `.task` from `./mediapipe/`, else the same model as base64 JSON
   (`./mediapipe/pose_landmarker_<m>.json`, for hosts that do not serve `.task`, e.g. the claude.ai
   artifact of the test page), else Google's model CDN.
 - **Next:** measure speed on phones; collect trick names per bounce; use pose to drop false BDCs
-  (needs more marked videos with tricks at the top); line detection for tiny athletes.
+  (needs more marked videos with tricks at the top); line contact while sitting / lying, "in the air" state.

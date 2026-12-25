@@ -20,6 +20,11 @@ export interface PersonBox {
 export interface PersonDetector {
   /** People inside the given squares (frame-width units: centre x, y and side), merged. */
   detect(tiles: Tile[]): PersonBox[];
+  /**
+   * Call before detecting after any wait: reloads the model if the page was in the background since,
+   * because a phone may then have dropped the graphics memory and the model silently finds nothing.
+   */
+  ready(): Promise<void>;
   close(): void;
 }
 
@@ -57,13 +62,19 @@ export async function createPersonDetector(
   const { FilesetResolver, ObjectDetector } = await import("@mediapipe/tasks-vision");
   const wasm = await firstReachable(o.wasmBases, (u) => `${u}/vision_wasm_internal.js`);
   const model: ModelSource = await loadModel(o.detectorUrls);
-  const detector = (await ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(wasm), {
+  const create = async () => (await ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(wasm), {
     baseOptions: { ...model, delegate: "CPU" },
     runningMode: "IMAGE",
     scoreThreshold: o.minScore,
     maxResults: 12,
     categoryAllowlist: ["person"],
   })) as unknown as Detector;
+  let detector = await create();
+  let stale = false;
+  const onVisibility = () => {
+    if (document.visibilityState === "hidden") stale = true;
+  };
+  document.addEventListener("visibilitychange", onVisibility);
 
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = INPUT;
@@ -102,7 +113,18 @@ export async function createPersonDetector(
       }
       return mergeBoxes(all).map((b) => ({ ...b, look: look(b) }));
     },
-    close: () => detector.close(),
+    async ready() {
+      while (stale) {
+        stale = false;
+        const fresh = await create();
+        detector.close();
+        detector = fresh;
+      }
+    },
+    close() {
+      document.removeEventListener("visibilitychange", onVisibility);
+      detector.close();
+    },
   };
 
   function look(b: Omit<PersonBox, "look">): number[] {

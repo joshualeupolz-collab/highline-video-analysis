@@ -100,8 +100,23 @@ export interface PlayOptions {
    * detection) still gets about `fps` samples per video second.
    */
   adaptive?: boolean;
+  /** Called before going on after the page was in the background (a phone may have dropped the GPU). */
+  onResume?: () => Promise<void>;
   onProgress?: (fraction: number) => void;
   signal?: AbortSignal;
+}
+
+/** Resolves as soon as the page is visible: browsers stop videos in the background. */
+export function pageVisible(): Promise<void> {
+  if (document.visibilityState !== "hidden") return Promise.resolve();
+  return new Promise((resolve) => {
+    const check = () => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", check);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", check);
+  });
 }
 
 /**
@@ -119,6 +134,7 @@ export async function playFrames(
 
   if (!v.requestVideoFrameCallback) {
     for (let t = 0; t < duration; t += step) {
+      await pageVisible();
       if (o.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       video.currentTime = t;
       await once(video, "seeked");
@@ -141,22 +157,76 @@ export async function playFrames(
     let handle = 0;
     let busy = 0;
     let calls = 0;
-    const finish = () => {
+    let suspended = false;
+    let closed = false;
+    let aliveAt = performance.now();
+    const stop = () => {
+      closed = true;
+      clearInterval(watchdog);
       v.cancelVideoFrameCallback?.(handle);
       video.removeEventListener("ended", finish);
+      document.removeEventListener("visibilitychange", onVisibility);
+      o.signal?.removeEventListener("abort", onAbort);
       video.pause();
       video.playbackRate = 1;
+    };
+    const fail = (err: unknown) => {
+      if (closed) return;
+      stop();
+      reject(err);
+    };
+    const finish = () => {
+      if (closed) return;
+      stop();
       o.onProgress?.(1);
       resolve(duration);
     };
-    const onVideoFrame = (_now: number, meta: { mediaTime: number }) => {
-      if (o.signal?.aborted) {
-        video.removeEventListener("ended", finish);
+    const onAbort = () => fail(new DOMException("Aborted", "AbortError"));
+    // Screen off or another app in front: the browser stops the video. Go on when the page is back.
+    const onVisibility = async () => {
+      if (document.visibilityState === "hidden") {
+        suspended = true;
         video.pause();
-        video.playbackRate = 1;
-        reject(new DOMException("Aborted", "AbortError"));
         return;
       }
+      if (!suspended) return;
+      try {
+        await o.onResume?.();
+      } catch (err) {
+        return fail(err);
+      }
+      if (closed || (document.visibilityState as string) === "hidden") return;
+      suspended = false;
+      aliveAt = performance.now();
+      video.play().catch(() => undefined);
+    };
+    // Whatever else stops the video (a call, a lost decoder, a missing "ended" event) must not hang the analysis
+    const watchdog = setInterval(() => {
+      if (suspended || document.visibilityState === "hidden") return;
+      if (video.ended || video.currentTime >= duration - 1e-3) return finish();
+      const quiet = performance.now() - aliveAt;
+      if (video.paused && quiet > 1000) video.play().catch(() => undefined);
+      if (quiet > 5000) {
+        aliveAt = performance.now();
+        video.currentTime = Math.min(duration, Math.max(0, last) + 0.02);
+      }
+    }, 1000);
+    const onVideoFrame = (_now: number, meta: { mediaTime: number }) => {
+      if (closed) return;
+      aliveAt = performance.now();
+      if (suspended) {
+        handle = v.requestVideoFrameCallback!(onVideoFrame);
+        return;
+      }
+      try {
+        sample(meta);
+      } catch (err) {
+        return fail(err);
+      }
+      aliveAt = performance.now();
+      handle = v.requestVideoFrameCallback!(onVideoFrame);
+    };
+    const sample = (meta: { mediaTime: number }) => {
       if (meta.mediaTime - last >= step * 0.9) {
         last = meta.mediaTime;
         const time = meta.mediaTime;
@@ -183,10 +253,14 @@ export async function playFrames(
           }
         }
       }
-      handle = v.requestVideoFrameCallback!(onVideoFrame);
     };
     handle = v.requestVideoFrameCallback!(onVideoFrame);
     video.addEventListener("ended", finish);
-    video.play().catch(reject);
+    document.addEventListener("visibilitychange", onVisibility);
+    o.signal?.addEventListener("abort", onAbort);
+    if (o.signal?.aborted) return onAbort();
+    if (document.visibilityState === "hidden") suspended = true;
+    // In the background play() is refused: the page coming back starts it
+    else video.play().catch((err) => (document.visibilityState === "hidden" ? undefined : fail(err)));
   });
 }

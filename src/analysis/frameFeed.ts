@@ -1,4 +1,4 @@
-import { loadVideo, playFrames, type PlayOptions } from "./videoFrames";
+import { loadVideo, pageVisible, playFrames, type PlayOptions } from "./videoFrames";
 
 /**
  * Where the analysis gets its pictures from. In the app this is a <video> element; tests feed
@@ -24,12 +24,13 @@ export function videoFeed(video: HTMLVideoElement): FrameFeed {
     image: video,
     play: (onFrame, options) => playFrames(video, onFrame, options),
     async seek(time) {
+      await pageVisible();
       video.pause();
       const t = Math.max(0, Math.min(time, video.duration - 0.05));
       if (Math.abs(video.currentTime - t) < 1e-3 && video.readyState >= 2 && !video.seeking) return t;
       await new Promise<void>((resolve) => {
         // A lost "seeked" event must not hang the analysis
-        const timer = setTimeout(resolve, 4000);
+        const timer = setTimeout(() => void pageVisible().then(resolve), 4000);
         video.addEventListener("seeked", () => (clearTimeout(timer), resolve()), { once: true });
         video.currentTime = t;
       });

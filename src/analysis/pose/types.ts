@@ -58,6 +58,10 @@ export interface PoseFrame {
 }
 
 export interface PoseTrack {
+  /** Time spent per kind of work (person detector, pose model, line search). */
+  work?: Record<string, { ms: number; calls: number }>;
+  /** Where the pose model ran. */
+  delegate?: "GPU" | "CPU";
   keypoints: readonly string[];
   videoWidth: number;
   videoHeight: number;
